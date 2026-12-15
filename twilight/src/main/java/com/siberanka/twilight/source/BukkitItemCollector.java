@@ -40,7 +40,13 @@ public final class BukkitItemCollector {
         Set<String> notices = new LinkedHashSet<>();
         collectRecipes(descriptors, notices);
         Bukkit.getOnlinePlayers().forEach(player -> {
-            for (ItemStack stack : player.getInventory().getContents()) add("inventory", stack, descriptors);
+            var inventory = player.getInventory();
+            // PlayerInventory#getContents is provider/server-implementation dependent for equipment slots.
+            // Read worn armour explicitly: CosmeticsCore applies its runtime item_model and equippable
+            // appearance to the Netherite target stack, and Twilight needs that live descriptor to emit
+            // the Bedrock wearable attachable and the matching Geyser item mapping.
+            for (ItemStack stack : inventory.getContents()) add("inventory", stack, descriptors);
+            for (ItemStack stack : inventory.getArmorContents()) add("worn-armor", stack, descriptors);
         });
         for (ProviderProbe probe : PROVIDERS) probe.collect(descriptors, issues, notices);
         collectBetterModel(descriptors, issues);
