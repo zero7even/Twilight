@@ -40,7 +40,15 @@ public final class BukkitItemCollector {
         Set<String> notices = new LinkedHashSet<>();
         collectRecipes(descriptors, notices);
         Bukkit.getOnlinePlayers().forEach(player -> {
-            for (ItemStack stack : player.getInventory().getContents()) add("inventory", stack, descriptors);
+            var inventory = player.getInventory();
+            for (ItemStack stack : inventory.getContents()) add("inventory", stack, descriptors);
+
+            // PlayerInventory#getContents is not a reliable source for worn equipment across Bukkit
+            // implementations. CosmeticsCore applies the selected Oraxen appearance to the actual
+            // Netherite armour stack; that transformed stack is in the armour slots, not necessarily
+            // in the ordinary inventory contents. Collect those slots explicitly so the descriptor
+            // carries the copied item_model + equippable asset into the Bedrock wearable compiler.
+            for (ItemStack stack : inventory.getArmorContents()) add("worn-armor", stack, descriptors);
         });
         for (ProviderProbe probe : PROVIDERS) probe.collect(descriptors, issues, notices);
         collectBetterModel(descriptors, issues);
