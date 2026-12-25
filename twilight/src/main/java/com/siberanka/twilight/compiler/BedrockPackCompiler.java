@@ -53,6 +53,34 @@ public final class BedrockPackCompiler {
     private Map<String, Map<String, ?>> serverBiomes = Map.of();
     private Set<String> currentBiomes = Set.of();
     private boolean nameplatePlugin;
+    private Set<String> chatSprites = Set.of();
+    private Map<String, String> chatHeadsKnown = Map.of();
+    private Map<String, String> chatHeadNames = Map.of();
+    private Path chatHeadSkinCache;
+    private Path chatHeadProfileCache;
+    private boolean chatHeadDownload;
+    private boolean chatHeadsConfigured;
+
+    /**
+     * Skins for chat player heads (with {@code withChatSprites}): learned players' skins by head, the players' names as
+     * they are written by head ({@code n/<lower case name>}), the skin cache and a profile lookup cache; {@code download} allows asking Mojang's profile and texture services.
+     */
+    public BedrockPackCompiler withChatHeads(Map<String, String> known, Map<String, String> names, Path skinCache,
+                                             Path profileCache, boolean download) {
+        chatHeadsKnown = known == null ? Map.of() : Map.copyOf(known);
+        chatHeadNames = names == null ? Map.of() : Map.copyOf(names);
+        chatHeadSkinCache = skinCache;
+        chatHeadProfileCache = profileCache;
+        chatHeadDownload = download;
+        chatHeadsConfigured = true;
+        return this;
+    }
+
+    /** Sets the atlas sprite keys needed by chat object components. */
+    public BedrockPackCompiler withChatSprites(Set<String> keys) {
+        chatSprites = keys == null ? Set.of() : new HashSet<>(keys);
+        return this;
+    }
     private com.siberanka.twilight.conflicts.Conflicts.CraftEngineYield craftEngineYield = com.siberanka.twilight.conflicts.Conflicts.CraftEngineYield.NONE;
 
     /** Leaves overlapping content to CraftEngine's Geyser extension. */
@@ -226,6 +254,8 @@ public final class BedrockPackCompiler {
         return this;
     }
     private boolean pocketJavaLayout = true;
+    private String scoreboardNumbers = "shown";
+    private String sidebarWidth = "bedrock";
     private boolean customBlocks = true;
     private Map<String, CustomItemDescriptor.Equipment> baseEquipment = Map.of();
 
@@ -258,6 +288,18 @@ public final class BedrockPackCompiler {
      */
     public BedrockPackCompiler withPocketContainerLayout(boolean java) {
         this.pocketJavaLayout = java;
+        return this;
+    }
+
+    /** Selects how the sidebar displays score numbers. */
+    public BedrockPackCompiler withScoreboardNumbers(String mode) {
+        this.scoreboardNumbers = mode;
+        return this;
+    }
+
+    /** Selects the sidebar width. */
+    public BedrockPackCompiler withSidebarWidth(String mode) {
+        this.sidebarWidth = mode;
         return this;
     }
     private int maxGlyphCell = 512;
@@ -807,18 +849,26 @@ public final class BedrockPackCompiler {
         // Text layout metrics serve every text surface; only chest titles also need the container layout.
         boolean textLayout = config.javaTextLayout();
         SoundCompiler.Result sounds;
+        ProfileLookup chatHeadLookup = null;
+        ChatHeadSkins chatHeads = null;
+        if (chatHeadsConfigured && chatSprites.stream().anyMatch(key -> key.startsWith("twilight:heads|"))) {
+            chatHeadLookup = new ProfileLookup(chatHeadProfileCache, chatHeadDownload);
+            chatHeads = new ChatHeadSkins(new SkinCache(chatHeadSkinCache, chatHeadDownload), chatHeadsKnown, chatHeadNames,
+                    chatHeadLookup, vanillaAssets);
+        }
         if (craftEngineYield.surfaces()) {
             fonts = new BitmapFontCompiler.Result(0, 0, 0, 0, 0, 0, null, List.of(), List.of());
             sounds = new SoundCompiler(resources, config.vanillaOverride(), vanillaAssets).compile(packFiles);
         } else if (vanillaAssets == null) {
             fonts = new BitmapFontCompiler(resources, null, config.vanillaOverride(), textLayout, config.javaGlyphTint())
-                    .maxCell(maxGlyphCell).compile(packFiles);
+                    .withSprites(chatSprites).withHeadSkins(chatHeads).maxCell(maxGlyphCell).compile(packFiles);
             sounds = new SoundCompiler(resources, config.vanillaOverride(), null).compile(packFiles);
         } else {
             fonts = new BitmapFontCompiler(resources, vanillaAssets, config.vanillaOverride(), textLayout, config.javaGlyphTint())
-                    .maxCell(maxGlyphCell).compile(packFiles);
+                    .withSprites(chatSprites).withHeadSkins(chatHeads).maxCell(maxGlyphCell).compile(packFiles);
             sounds = new SoundCompiler(resources, config.vanillaOverride(), vanillaAssets).compile(packFiles);
         }
+        if (chatHeadLookup != null) chatHeadLookup.save();
         problems.addAll(fonts.problems());
         problems.addAll(sounds.problems());
         notices.addAll(fonts.notices());
@@ -853,15 +903,20 @@ public final class BedrockPackCompiler {
             if (config.javaTextSurfaces()) {
                 layerSurfaces.add(TextLayoutTable.ACTIONBAR_LAYERS);
                 layerSurfaces.add(TextLayoutTable.BOSS_LAYERS);
+                layerSurfaces.add(TextLayoutTable.TITLE_LAYERS);
+                layerSurfaces.add(TextLayoutTable.SUBTITLE_LAYERS);
             }
         }
         // Boss bars: colours Java draws transparent are hidden, colours with redrawn sprites keep them.
         java.util.Set<String> styledBars = java.util.Set.of();
         java.util.Set<String> barSprites = java.util.Set.of();
         if (fonts.layout() != null && layerSurfaces.contains(TextLayoutTable.BOSS_LAYERS)) {
-            styledBars = BossBars.styled(resources);
-            barSprites = BossBars.writeSprites(resources, vanillaAssets, styledBars, packFiles);
-            styledBars = BossBars.drawn(styledBars, barSprites);
+            // Bedrock tints one white texture with its own palette; Java's sprites (the pack's, else vanilla)
+            // give every visible colour Java's exact look.
+            styledBars = vanillaAssets == null ? BossBars.styled(resources) : BossBars.visible(resources);
+            java.util.Set<String> hiddenBars = BossBars.hidden(resources);
+            barSprites = BossBars.writeSprites(resources, vanillaAssets, styledBars, hiddenBars, packFiles);
+            styledBars = BossBars.drawn(styledBars, hiddenBars, barSprites);
         }
         if (fonts.layout() != null) {
             TextLayoutTable table = fonts.layout();
@@ -871,7 +926,8 @@ public final class BedrockPackCompiler {
             if (layerSurfaces.contains(TextLayoutTable.BOSS_LAYERS)) {
                 table = table.withHiddenBossBars(BossBars.hidden(resources)).withStyledBossBars(styledBars);
             }
-            packFiles.put(TextLayoutTable.PATH, table.withLayers(layerSurfaces).toJson().toString()
+            packFiles.put(TextLayoutTable.PATH, table.withLayers(layerSurfaces)
+                    .withScoreboardNumbersJava("java".equals(scoreboardNumbers)).toJson().toString()
                     .getBytes(StandardCharsets.UTF_8));
         }
         if (config.javaContainerLayout()) {
@@ -882,11 +938,24 @@ public final class BedrockPackCompiler {
                 packFiles.put(JavaContainerUi.REDSTONE_PATH, jsonBytes(JavaContainerUi.redstoneScreen()));
             }
         }
-        if (layerSurfaces.contains(TextLayoutTable.BOSS_LAYERS)) {
-            packFiles.put(JavaHudUi.PATH, jsonBytes(JavaHudUi.hudScreen(styledBars, barSprites)));
+        if (layerSurfaces.contains(TextLayoutTable.BOSS_LAYERS) || (config.javaTextLayers() && config.javaTextSurfaces())) {
+            packFiles.put(JavaHudUi.PATH, jsonBytes(fonts.layout() == null
+                    ? JavaHudUi.withBedrockNames(JavaHudUi.hudScreen(styledBars, barSprites))
+                    : JavaHudUi.hudScreen(styledBars, barSprites, fonts.layout().hudScreen())));
             packFiles.put(JavaHudUi.CLEAR_TEXTURE + ".png", TextureSet.png(
                     new java.awt.image.BufferedImage(1, 1, java.awt.image.BufferedImage.TYPE_INT_ARGB)));
         }
+
+        String scoreboardMode = scoreboardNumbers;
+        if ("java".equals(scoreboardMode) && !(textLayout && config.javaTextSurfaces())) {
+            notices.add("ui.scoreboard-numbers: java needs ui.java-text-layout and ui.java-text-surfaces");
+            scoreboardMode = "shown";
+        } else if ("java".equals(scoreboardMode) && fonts.layout() == null) {
+            // Without custom fonts there is no table to carry the setting.
+            packFiles.put(TextLayoutTable.NUMBERS_PATH, "{\"scoreboard_numbers\":\"java\"}".getBytes(StandardCharsets.UTF_8));
+        }
+        JsonObject scoreboardUi = ScoreboardUi.build(scoreboardMode, "java".equals(sidebarWidth));
+        if (scoreboardUi != null) packFiles.put("ui/scoreboards.json", jsonBytes(scoreboardUi));
 
         String background = config.nametagBackground();
         if ("hidden".equals(background) || "auto".equals(background) && nameplatePlugin) {
@@ -1917,20 +1986,26 @@ public final class BedrockPackCompiler {
         return root;
     }
 
-    private static String dynamicStateExpression(String type, boolean expanded) {
+    static String dynamicStateExpression(String type, boolean expanded) {
         if (type.equals("trident")) return "(q.can_damage_nearby_mobs || (" + USING
                 + ") || (c.item_slot == 'main_hand' && q.main_hand_item_use_duration > 0.0)) ? 1 : 0";
         // Java bow pull is elapsed use ticks / 20; Bedrock counts down from the maximum, so the difference is elapsed ticks (K20).
+        // The gate leaves out item_remaining_use_duration: in pre_animation it reads 0 for a drawn bow on current clients,
+        // which kept every custom bow on its idle model (measured 2026-12-19).
+        // The default-config crossbow keeps its released expression.
+        boolean releasedCrossbow = type.equals("crossbow") && !expanded;
         String progress = type.equals("crossbow")
                 ? (expanded
-                    ? "math.clamp((q.main_hand_item_max_duration - q.main_hand_item_use_duration) / math.max(1.0, q.main_hand_item_max_duration), 0.0, 1.0)"
+                    // Java crossbow/pull is elapsed ticks over the charge time (25 ticks without Quick Charge); Bedrock's
+                    // maximum use duration is far longer, so dividing by it never left the first stage (measured 2026-12-19).
+                    ? "math.clamp((q.main_hand_item_max_duration - q.main_hand_item_use_duration) / 25.0, 0.0, 1.0)"
                     : "math.clamp(1.0 - q.item_remaining_use_duration(c.item_slot, 1.0), 0.0, 1.0)")
                 : "math.clamp((q.main_hand_item_max_duration - q.main_hand_item_use_duration) / 20.0, 0.0, 1.0)";
         String secondThreshold = type.equals("crossbow") ? "0.58" : "0.65";
         String finalThreshold = type.equals("crossbow") ? "1.0" : "0.9";
-        return (expanded ? "(c.item_slot == 'main_hand' && q.is_using_item && q.item_remaining_use_duration(c.item_slot) > 0.0"
-                + (type.equals("crossbow") ? " && !q.item_is_charged" : "") + ") ? ("
-                : "(q.is_using_item && q.item_remaining_use_duration(c.item_slot) > 0.0) ? (") + progress +
+        String gate = releasedCrossbow ? "(q.is_using_item && q.item_remaining_use_duration(c.item_slot) > 0.0) ? ("
+                : "(c.item_slot == 'main_hand' && q.is_using_item" + (type.equals("crossbow") ? " && !q.item_is_charged" : "") + ") ? (";
+        return gate + progress +
                 " >= " + finalThreshold + " ? 3 : (" + progress + " >= " + secondThreshold + " ? 2 : 1)) : 0";
     }
 

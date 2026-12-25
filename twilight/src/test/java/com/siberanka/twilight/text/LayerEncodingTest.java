@@ -13,6 +13,69 @@ import static org.junit.jupiter.api.Assertions.*;
  * expressions ({@code '%.Ns' * t}, {@code t - prefix}) cut it back into the layers.
  */
 class LayerEncodingTest {
+    @Test
+    void titleSurfaceSettings() {
+        assertEquals(4, LayerEncoding.layers("title"));
+        assertEquals(768, LayerEncoding.BLOCK_BYTES.get("subtitle").intValue());
+        TextLayoutTable table = new TextLayoutTable(java.util.Map.of(), 0, 0);
+        assertFalse(table.layers("title"));
+        assertTrue(table.withLayers(java.util.Set.of("title")).layers("title"));
+    }
+
+    @Test
+    void paddedBlocksTurnSpacesIntoSpacersToReachWholeCodes() {
+        String top = "one two three";
+        // The prefix is 3 bytes and the top layer is 13; these sizes leave 7 and 8 bytes.
+        for (int size : new int[]{23, 24}) {
+            int[] sizes = {size, 20};
+            List<String> layers = List.of("bottom", top);
+            assertNull(LayerEncoding.encode(layers, sizes, 256, "", 2, -1));
+            String encoded = LayerEncoding.encode(layers, sizes, 256, "", 2, 0xF801);
+            assertNotNull(encoded);
+            String first = byteCut(LayerEncoding.CLIENT_PREFIX + encoded, 0, size);
+            assertTrue(first.contains("\uF801"));
+            assertTrue(first.endsWith("\u00a7r"));
+            assertEquals(size, bytes(first));
+            assertNull(LayerEncoding.encode(List.of("bottom", "\u00a7l" + top),
+                    new int[]{size + 3, 20}, 256, "", 2, 0xF801));
+        }
+    }
+
+    @Test
+    void widerProfilesFitLongBossBarLayers() {
+        List<String> layers = List.of("\ue000".repeat(35), "\ue001".repeat(25),
+                "\ue002".repeat(19), "\ue003".repeat(34));
+        String encoded = LayerEncoding.encodeBossBar(layers, 256, LayerEncoding.LAYERED, "", 4, -1);
+        assertNotNull(encoded);
+        int selected = -1;
+        for (int profile = 8; profile < LayerEncoding.BOSS_PROFILES.size(); profile++) {
+            if (encoded.startsWith(LayerEncoding.LAYERED + LayerEncoding.profileMark(profile))) {
+                selected = profile;
+                break;
+            }
+        }
+        assertTrue(selected >= 8);
+        int[] sizes = LayerEncoding.BOSS_PROFILES.get(selected);
+        String sent = LayerEncoding.CLIENT_PREFIX + encoded;
+        for (int block = 0; block < layers.size(); block++) {
+            assertTrue(byteCut(sent, LayerEncoding.blockStart(block, sizes), sizes[block])
+                    .contains(layers.get(layers.size() - 1 - block)));
+        }
+    }
+
+    @Test
+    void profileMarksStayOneCharacterDigits() {
+        assertTrue(LayerEncoding.profileMark(10).endsWith("\u00a7a\u00a7r"));
+    }
+
+    @Test
+    void surfaceLayerLimits() {
+        List<String> six = List.of("abc", "def", "ghi", "jkl", "mno", "pqr");
+        assertNotNull(LayerEncoding.encode(six, 768, 768, Integer.MAX_VALUE, "",
+                LayerEncoding.layers(TextLayoutTable.ACTIONBAR_LAYERS)));
+        assertNull(LayerEncoding.encode(six.subList(0, 5), 120, 96, Integer.MAX_VALUE, "",
+                LayerEncoding.layers(TextLayoutTable.BOSS_LAYERS)));
+    }
     private static final int BLOCK = LayerEncoding.BLOCK_BYTES.get(TextLayoutTable.CHEST_LAYERS);
 
     @Test
@@ -75,6 +138,57 @@ class LayerEncodingTest {
     }
 
     @Test
+    void bossProfilesKeepTodaysEncodingWhenItFits() {
+        String text = "Time: 0:00 PM" + codes("@f81a") + "Your Location: " + codes("@7") + "Unknown world" + codes("@r")
+                + " (-104,200,0)" + codes("@f81a") + "Weather: Sunny ";
+        String backgrounds = codes("@f70c@f81f@f81c@f711@f801@f70f@f70d").repeat(3);
+        List<String> layers = List.of(backgrounds, codes("@f803@f702@f805@f60e@f70e@f808@f700"),
+                codes("@f804@f738@f73a"), text);
+        String original = LayerEncoding.encode(layers, 120, 96, 256, LayerEncoding.LAYERED, 4);
+        assertNotNull(original);
+        assertEquals(original, LayerEncoding.encodeBossBar(layers, 256, LayerEncoding.LAYERED, "", 4));
+    }
+
+    @Test
+    void bossProfilesFitCustomNameplatesLayerSizes() {
+        List<String> layers = List.of("\ue000".repeat(33), "\ue001".repeat(25),
+                "\ue002".repeat(16), "\ue003".repeat(28));
+        assertNull(LayerEncoding.encode(layers, 120, 96, 256, LayerEncoding.LAYERED, 4));
+        String encoded = LayerEncoding.encodeBossBar(layers, 256, LayerEncoding.LAYERED, "", 4);
+        assertNotNull(encoded);
+        // Block 0 uses 84 + 3 + 6 + 12 = 105 bytes, leaving 15 of 120 for padding.
+        assertTrue(encoded.startsWith(LayerEncoding.LAYERED + LayerEncoding.profileMark(1)));
+        String sent = LayerEncoding.CLIENT_PREFIX + encoded;
+        int[] sizes = LayerEncoding.BOSS_PROFILES.get(1);
+        for (int block = 0; block < layers.size(); block++) {
+            String cut = byteCut(sent, LayerEncoding.blockStart(block, sizes), sizes[block]);
+            assertTrue(cut.contains(layers.get(layers.size() - 1 - block)), "block " + block);
+        }
+    }
+
+    @Test
+    void profileMarksShareOnePrefix() {
+        for (int profile = 1; profile < 8; profile++) {
+            assertTrue(LayerEncoding.profileMark(profile).startsWith(LayerEncoding.PROFILED));
+            assertEquals(12, LayerEncoding.bytes(LayerEncoding.profileMark(profile)));
+        }
+    }
+
+    @Test
+    void profileMarksSurviveGeyser() {
+        for (int profile = 1; profile < 8; profile++) {
+            String name = LayerEncoding.CLIENT_PREFIX + LayerEncoding.LAYERED + LayerEncoding.profileMark(profile)
+                    + LayerEncoding.HIDDEN_BAR + "x";
+            assertEquals(name, geyser(name));
+        }
+    }
+
+    private static String byteCut(String text, int start, int size) {
+        byte[] all = text.getBytes(StandardCharsets.UTF_8);
+        return new String(Arrays.copyOfRange(all, start, Math.min(all.length, start + size)), StandardCharsets.UTF_8);
+    }
+
+    @Test
     void layersThatDoNotFitTheirBlockAreRejected() {
         assertNull(LayerEncoding.encode(List.of("x", codes("@e020").repeat(300)), BLOCK, Integer.MAX_VALUE), "top block too long");
         assertEquals("abc", LayerEncoding.encode(List.of("abc"), BLOCK, Integer.MAX_VALUE), "a single (shifted) layer is sent as it is");
@@ -119,6 +233,13 @@ class LayerEncodingTest {
                     String prefix = LayerEncoding.CLIENT_PREFIX + LayerEncoding.styledBar(colour, other);
                     assertEquals(other == overlay, block(sent, 0, bytes(prefix)).equals(prefix), overlay + "/" + other);
                 }
+                // The sprites look for the marker anywhere in the name.
+                for (int otherColour = 0; otherColour < 7; otherColour++) {
+                    assertEquals(otherColour == colour, sent.contains(LayerEncoding.styledBarColour(otherColour)));
+                    for (int other = 0; other < 5; other++) {
+                        assertEquals(otherColour == colour && other == overlay, sent.contains(LayerEncoding.styledBar(otherColour, other)));
+                    }
+                }
             }
         }
         // A hidden bar whose name starts with a colour or a reset never selects a styled colour.
@@ -126,6 +247,10 @@ class LayerEncodingTest {
         for (int colour = 0; colour < 7; colour++) {
             String prefix = LayerEncoding.CLIENT_PREFIX + LayerEncoding.styledBarColour(colour);
             assertNotEquals(prefix, block(hiddenName, 0, bytes(prefix)));
+            assertFalse(hiddenName.contains(LayerEncoding.styledBarColour(colour)));
+            for (int id = 0; id < 16; id++) for (int layer = 0; layer < LayerEncoding.HUD_LAYERS; layer++) {
+                assertFalse(LayerEncoding.hudAnchor(id, layer).contains(LayerEncoding.styledBarColour(colour)));
+            }
         }
     }
 
@@ -177,5 +302,18 @@ class LayerEncodingTest {
         if (result.endsWith("\u00a7")) result = result.substring(0, result.length() - 1);
         if (result.endsWith("\u00a7r")) result = result.substring(0, result.length() - 2);
         return result;
+    }
+
+    @Test
+    void compactKeepsWhatIsDrawnWithFewerCodes() {
+        java.util.function.IntPredicate spacer = codePoint -> codePoint >= 0xF800 && codePoint < 0xF820;
+        assertEquals("\u00a76Name", LayerEncoding.compact("\u00a7r\u00a76N\u00a7r\u00a76a\u00a7r\u00a76m\u00a7r\u00a76e", spacer));
+        assertEquals("a\u00a76b\u00a7rc", LayerEncoding.compact("a\u00a7r\u00a76b\u00a7rc", spacer), "back to the default colour");
+        assertEquals("\u00a76a \uf803b", LayerEncoding.compact("\u00a76a\u00a7r \uf803\u00a7r\u00a76b", spacer), "blanks take any colour");
+        assertEquals("\u00a7c\u00a7lab\u00a7r c", LayerEncoding.compact("\u00a7c\u00a7la\u00a7r\u00a7c\u00a7lb\u00a7r c", spacer), "bold widens a blank");
+        assertEquals("\u00a7c\u00a7la\u00a7r\u00a7e\u00a7lb", LayerEncoding.compact("\u00a7r\u00a7c\u00a7la\u00a7r\u00a7e\u00a7lb", spacer));
+        assertEquals("\u00a76a\u00a7r\u00a7eb", LayerEncoding.compact("\u00a76a\u00a7eb", spacer), "as Geyser writes it");
+        assertEquals("a\u00a7cb\u00a7rc", LayerEncoding.compact("\u00a7fa\u00a7cb\u00a7fc", spacer, 'f'), "the surface's own colour");
+        assertEquals("", LayerEncoding.compact("\u00a7r\u00a76", spacer));
     }
 }

@@ -38,6 +38,22 @@ class DatapackItemCollectorTest {
             assertTrue(result.notices().stream().anyMatch(n -> n.startsWith("datapack static analysis: functions=3")));
         }
     }
+    @Test void readsAModelWithoutANamespaceAsMinecraft() throws Exception {
+        write("assets/minecraft/items/cloud.json", "{}");
+        write("data/demo/loot_table/chest.json", """
+                {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:potion","functions":[
+                {"function":"minecraft:set_components","components":{"minecraft:item_model":"cloud"}}]},
+                {"type":"minecraft:item","name":"minecraft:stick","functions":[
+                {"function":"minecraft:set_components","components":{"minecraft:item_model":"potion"}}]}]}]}
+                """);
+        TwilightConfig config = new TwilightConfig(false,true,false,false,40,100,10_000_000,1000,
+                false,true,List.of(),"auto",false,false,3);
+        try (ResourceIndex index = ResourceIndex.build(List.of(new ContentSource("fixture",
+                ContentSource.Kind.DATAPACK,root,100)),config)) {
+            var result = DatapackItemCollector.collect(index, false, 48);
+            assertEquals(List.of("minecraft:cloud"), result.items().stream().map(i -> i.itemModel().orElse("")).toList());
+        }
+    }
     @Test void staticAnalysisOffKeepsOldResult() throws Exception {
         writeStaticAnalysisFixture();
         TwilightConfig config = new TwilightConfig(false,true,false,false,40,100,10_000_000,1000,
@@ -49,6 +65,30 @@ class DatapackItemCollectorTest {
             assertEquals(oldResult, disabledResult);
             assertFalse(oldResult.items().stream().anyMatch(i -> i.itemModel().orElse("").equals("demo:wand")));
             assertFalse(disabledResult.items().stream().anyMatch(i -> i.itemModel().orElse("").equals("demo:wand")));
+        }
+    }
+    @Test void readsVillagerTradeStacksAndGivenModifier() throws Exception {
+        write("data/demo/villager_trade/smith/blade.json", """
+                {"wants":{"id":"minecraft:emerald","count":4},
+                 "gives":{"id":"minecraft:iron_sword","components":{"minecraft:item_model":"demo:blade"}},
+                 "max_uses":4}""");
+        write("data/demo/villager_trade/smith/shield.json", """
+                {"wants":{"id":"minecraft:emerald","count":8},"gives":{"id":"minecraft:shield"},
+                 "given_item_modifier":"demo:tower"}""");
+        for (String model : List.of("blade", "tower_shield"))
+            write("assets/demo/items/" + model + ".json", "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"demo:item/" + model + "\"}}");
+        write("data/demo/item_modifier/tower.json", """
+                {"function":"minecraft:set_components","components":{"minecraft:item_model":"demo:tower_shield"}}""");
+        TwilightConfig config = new TwilightConfig(false,true,false,false,40,100,10_000_000,1000,
+                false,true,List.of(),"auto",false,false,3);
+        try (ResourceIndex index = ResourceIndex.build(List.of(new ContentSource("fixture",
+                ContentSource.Kind.DATAPACK,root,100)),config)) {
+            var result = DatapackItemCollector.collect(index);
+            assertTrue(result.items().stream().anyMatch(i -> i.baseItem().equals("minecraft:iron_sword")
+                    && i.itemModel().orElse("").equals("demo:blade")));
+            assertTrue(result.items().stream().anyMatch(i -> i.baseItem().equals("minecraft:shield")
+                    && i.itemModel().orElse("").equals("demo:tower_shield")));
+            assertFalse(result.items().stream().anyMatch(i -> i.baseItem().equals("minecraft:emerald")));
         }
     }
     @Test void capsCollectedHeadTextures() throws Exception {

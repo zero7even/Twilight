@@ -13,11 +13,19 @@ import org.geysermc.geyser.registry.Registries;
 import org.geysermc.geyser.session.GeyserSession;
 import org.geysermc.geyser.translator.protocol.PacketTranslator;
 import org.geysermc.mcprotocollib.network.packet.Packet;
+import org.geysermc.mcprotocollib.protocol.data.game.Holder;
+import org.geysermc.mcprotocollib.protocol.data.game.RegistryEntry;
+import org.geysermc.mcprotocollib.protocol.data.game.ServerLink;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundBossEventPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundDisguisedChatPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundPlayerChatPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundSystemChatPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundShowDialogGamePacket;
+import org.geysermc.mcprotocollib.protocol.packet.configuration.clientbound.ClientboundShowDialogConfigurationPacket;
+import org.geysermc.mcprotocollib.protocol.packet.configuration.clientbound.ClientboundRegistryDataPacket;
+import org.geysermc.mcprotocollib.protocol.packet.common.clientbound.ClientboundServerLinksPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.entity.ClientboundSetEntityDataPacket;
+import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.entity.ClientboundSetPassengersPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.inventory.ClientboundOpenScreenPacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.scoreboard.ClientboundSetObjectivePacket;
 import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.scoreboard.ClientboundSetPlayerTeamPacket;
@@ -59,8 +67,49 @@ import java.util.zip.ZipFile;
  * Geyser relocates Adventure on some platforms; components are handled by {@link AdventureTextLayout}.
  */
 public final class GeyserTextLayoutBridge implements AutoCloseable {
-    /** The layout table and pack translation keys of one pack. */
-    public record Layout(TextLayoutTable table, Set<String> packKeys) {}
+    private static final ThreadLocal<GeyserSession> LAYING_OUT = new ThreadLocal<>();
+    /**
+     * Chat packets are walked with an empty table while chat sprites are learned and the served pack has no table yet,
+     * so that the first sprites can be learned; with no glyphs, the text stays unchanged.
+     */
+    private static final TextLayoutTable NO_GLYPHS = new TextLayoutTable(Map.of(), 0xF800, 32);
+    private static final Set<Class<?>> CHAT = Set.of(ClientboundSystemChatPacket.class, ClientboundPlayerChatPacket.class,
+            ClientboundDisguisedChatPacket.class);
+
+    /**
+     * Reports the chat atlas sprites laid out for a session (on the thread that lays them out; keep it cheap),
+     * or stops reporting with null. Replaces any other sprite observer of this runtime.
+     */
+    public void onSprites(java.util.function.BiConsumer<GeyserSession, String> listener) {
+        if (listener == null) {
+            AdventureTextLayout.observeSprites(null);
+        } else {
+            AdventureTextLayout.observeSprites(key -> {
+                GeyserSession session = LAYING_OUT.get();
+                if (session != null) listener.accept(session, key);
+            });
+        }
+    }
+
+    /**
+     * What one pack says about text.
+     *
+     * @param table the layout table, or null for a pack without custom fonts
+     * @param packKeys the pack's translation keys
+     * @param numbersJava whether the pack's scoreboard hides numbers that Java does not show
+     */
+    public record Layout(TextLayoutTable table, Set<String> packKeys, boolean numbersJava) {
+        public Layout(TextLayoutTable table, Set<String> packKeys) {
+            this(table, packKeys, table != null && table.scoreboardNumbersJava());
+        }
+
+        /** For the log. */
+        public static String describe(Layout layout) {
+            if (layout == null) return "idle: the served pack has no layout table";
+            return layout.table == null ? "only scoreboard numbers: the served pack has no layout table"
+                    : layout.table.entryCount() + " font entries";
+        }
+    }
 
     /** Where the layout of a Bedrock session's pack comes from. */
     public interface LayoutSource {
@@ -80,10 +129,7 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
             private volatile Layout layout;
 
             @Override public void refresh() throws IOException {
-                TextLayoutTable table = readTable(pack);
-                Set<String> keys = new java.util.HashSet<>();
-                GeyserLanguageBridge.read(pack).values().forEach(strings -> keys.addAll(strings.keySet()));
-                layout = table == null ? null : new Layout(table, Set.copyOf(keys));
+                layout = readLayout(pack);
             }
 
             @Override public Layout layout(GeyserSession session) {
@@ -91,8 +137,7 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
             }
 
             @Override public String describe() {
-                Layout current = layout;
-                return current == null ? "idle: the served pack has no layout table" : current.table().entryCount() + " font entries";
+                return Layout.describe(layout);
             }
         };
     }
@@ -100,7 +145,7 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
     /** The layout of a pack file, for sources that cache it per pack. */
     public static Layout readLayout(Path pack) throws IOException {
         TextLayoutTable table = readTable(pack);
-        if (table == null) return null;
+        if (table == null) return numbersJava(pack) ? new Layout(null, Set.of(), true) : null;
         Set<String> keys = new java.util.HashSet<>();
         GeyserLanguageBridge.read(pack).values().forEach(strings -> keys.addAll(strings.keySet()));
         return new Layout(table, Set.copyOf(keys));
@@ -109,6 +154,8 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
     private final LayoutSource source;
     private final Logger logger;
     private final EventRegistrar registrar;
+    private final TextDump dump = TextDump.fromSystemProperty();
+    private boolean dumpLogged;
     private final Map<Class<? extends Packet>, Surface<?>> surfaces = new LinkedHashMap<>();
     private final Set<String> loggedFailures = ConcurrentHashMap.newKeySet();
 
@@ -118,19 +165,94 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
         this.registrar = EventRegistrar.of(owner);
         surface(ClientboundOpenScreenPacket.class, this::openScreen);
         if (!allSurfaces) return;
+        try {
+            surface(ClientboundShowDialogGamePacket.class, (session, packet, table) -> {
+                if (!packet.getDialog().isCustom()) return packet;
+                var original = packet.getDialog().custom();
+                var rewritten = dialogText(session, original, table);
+                return rewritten == original ? packet : packet.withDialog(Holder.ofCustom(rewritten));
+            });
+            surface(ClientboundShowDialogConfigurationPacket.class, (session, packet, table) -> {
+                var original = packet.getDialog();
+                var rewritten = dialogText(session, original, table);
+                return rewritten == original ? packet : packet.withDialog(rewritten);
+            });
+            surface(ClientboundRegistryDataPacket.class, (session, packet, table) -> {
+                Object key = ClientboundRegistryDataPacket.class.getMethod("getRegistry").invoke(packet);
+                // The key class is package-private; asString is called through its public interface.
+                String registry = null;
+                for (Class<?> type : key.getClass().getInterfaces()) {
+                    try {
+                        registry = String.valueOf(type.getMethod("asString").invoke(key));
+                        break;
+                    } catch (NoSuchMethodException ignored) {
+                        // Another interface of the key class.
+                    }
+                }
+                if (registry == null) registry = String.valueOf(key);
+                if (!registry.equals("minecraft:dialog")) return packet;
+                List<Object> entries = DialogText.registryEntries(packet.getEntries(), dialog -> dialogText(session, dialog, table));
+                if (entries == (Object) packet.getEntries()) return packet;
+                @SuppressWarnings("unchecked")
+                List<RegistryEntry> rewritten = (List<RegistryEntry>) (List<?>) entries;
+                return packet.withEntries(rewritten);
+            });
+            surface(ClientboundServerLinksPacket.class, (session, packet, table) -> {
+                List<ServerLink> links = new ArrayList<>();
+                boolean changed = false;
+                for (ServerLink link : packet.getLinks()) {
+                    Object label = ServerLink.class.getMethod("unknownType").invoke(link);
+                    ServerLink replacement = link;
+                    if (label != null) {
+                        Object laid = TextSurfaces.layoutValue(label, table, TextLayout.Mode.LEFT,
+                                new TextSurfaces.Options(translations(session), false, null));
+                        if (laid != label) {
+                            replacement = null;
+                            for (var constructor : ServerLink.class.getConstructors()) {
+                                if (constructor.getParameterCount() == 3) {
+                                    replacement = (ServerLink) constructor.newInstance(link.knownType(), laid, link.link());
+                                    break;
+                                }
+                            }
+                            if (replacement == null) throw new NoSuchMethodException("ServerLink constructor");
+                            changed = true;
+                        }
+                    }
+                    links.add(replacement);
+                }
+                return changed ? packet.withLinks(links) : packet;
+            });
+        } catch (NoClassDefFoundError missing) {
+            surfaces.keySet().removeIf(type -> type.getSimpleName().equals("ClientboundShowDialogGamePacket")
+                    || type.getSimpleName().equals("ClientboundShowDialogConfigurationPacket")
+                    || type.getSimpleName().equals("ClientboundRegistryDataPacket")
+                    || type.getSimpleName().equals("ClientboundServerLinksPacket"));
+            logger.info("Geyser dialog or server link packet classes are unavailable; their text keeps Bedrock's layout.");
+        }
         surface(ClientboundSystemChatPacket.class, (session, packet, table) -> packet.isOverlay()
                 ? TextSurfaces.rewrite(packet, table, hud(session, TextLayoutTable.ACTIONBAR_LAYERS), TextLayout.Mode.CENTERED, "Content")
                 : TextSurfaces.rewrite(packet, table, translations(session), TextLayout.Mode.LEFT, "Content"));
         surface(ClientboundPlayerChatPacket.class, (session, packet, table) -> TextSurfaces.rewrite(packet, table, translations(session), TextLayout.Mode.LEFT, "Content", "UnsignedContent", "Name", "TargetName"));
         surface(ClientboundDisguisedChatPacket.class, (session, packet, table) -> TextSurfaces.rewrite(packet, table, translations(session), TextLayout.Mode.LEFT, "Message", "Name", "TargetName"));
         surface(ClientboundSetActionBarTextPacket.class, (session, packet, table) -> TextSurfaces.rewrite(packet, table, hud(session, TextLayoutTable.ACTIONBAR_LAYERS), TextLayout.Mode.CENTERED, "Text"));
-        surface(ClientboundSetTitleTextPacket.class, (session, packet, table) -> TextSurfaces.rewrite(packet, table, translations(session), TextLayout.Mode.CENTERED, "Text"));
-        surface(ClientboundSetSubtitleTextPacket.class, (session, packet, table) -> TextSurfaces.rewrite(packet, table, translations(session), TextLayout.Mode.CENTERED, "Text"));
+        surface(ClientboundSetTitleTextPacket.class, (session, packet, table) -> TextSurfaces.rewrite(packet, table, hud(session, TextLayoutTable.TITLE_LAYERS), TextLayout.Mode.CENTERED, "Text"));
+        surface(ClientboundSetSubtitleTextPacket.class, (session, packet, table) -> TextSurfaces.rewrite(packet, table, hud(session, TextLayoutTable.SUBTITLE_LAYERS), TextLayout.Mode.CENTERED, "Text"));
         surface(ClientboundBossEventPacket.class, this::bossBar);
-        surface(ClientboundSetObjectivePacket.class, (session, packet, table) -> TextSurfaces.rewrite(packet, table, translations(session), TextLayout.Mode.CENTERED, "DisplayName"));
+        surface(ClientboundSetObjectivePacket.class, (session, packet, table) -> {
+            ClientboundSetObjectivePacket rewritten = TextSurfaces.rewrite(packet, table, translations(session), TextLayout.Mode.CENTERED, "DisplayName");
+            return table.scoreboardNumbersJava() ? TextSurfaces.hideNumbers(rewritten) : rewritten;
+        });
         surface(ClientboundSetPlayerTeamPacket.class, (session, packet, table) -> TextSurfaces.rewrite(packet, table, translations(session), TextLayout.Mode.LEFT, "DisplayName", "PlayerPrefix", "PlayerSuffix"));
         surface(ClientboundSetScorePacket.class, (session, packet, table) -> TextSurfaces.rewrite(packet, table, translations(session), TextLayout.Mode.LEFT, "Display"));
-        surface(ClientboundSetEntityDataPacket.class, (session, packet, table) -> TextSurfaces.entityData(packet, table, translations(session)));
+        surface(ClientboundSetEntityDataPacket.class, (session, packet, table) -> TextSurfaces.entityData(packet, table,
+                translations(session), id -> session.getEntityCache().getEntityByJavaId(id)
+                        instanceof org.geysermc.geyser.entity.type.TextDisplayEntity
+                        ? textDisplay(session, id, packet)
+                        : null, TEXT_SHAPES ? (id, above) -> showLayers(session, id, above) : null));
+        if (TEXT_SHAPES && MOUNT_DROP > 0) surface(ClientboundSetPassengersPacket.class, (session, packet, table) -> {
+            mountedDisplays(session, packet);
+            return packet;
+        });
     }
 
     /**
@@ -155,7 +277,27 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
         surfaces.put(type, new Surface<>(type, rewrite));
     }
 
+    private org.cloudburstmc.nbt.NbtMap dialogText(GeyserSession session, org.cloudburstmc.nbt.NbtMap dialog,
+                                                   TextLayoutTable table) {
+        String locale = session.locale() == null ? "en_us" : session.locale();
+        var options = new TextSurfaces.Options(translations(session), false, null);
+        return DialogText.rewrite(dialog, tag -> {
+            try {
+                Object component = org.geysermc.geyser.translator.text.MessageTranslator.class
+                        .getMethod("componentFromNbtTag", Object.class).invoke(null, tag);
+                Object laid = TextSurfaces.layoutValue(component, table, TextLayout.Mode.LEFT, options);
+                return laid == component ? tag : GeyserMessages.convert(laid, locale, true);
+            } catch (ReflectiveOperationException failure) {
+                throw new IllegalStateException(failure);
+            }
+        });
+    }
+
     private synchronized void attach() {
+        if (dump != null && !dumpLogged) {
+            logger.info("Text dump active: " + dump.path());
+            dumpLogged = true;
+        }
         try {
             source.refresh();
         } catch (IOException | RuntimeException failure) {
@@ -192,12 +334,103 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
         return key -> keys.contains(key) ? org.geysermc.geyser.text.MinecraftLocale.getLocaleString(key, locale) : null;
     }
 
+    private static final boolean TEXT_SHAPES = GeyserTextDisplays.shapes();
+
+    /** Further layers of text displays per session, null where the connection takes no handler (weak keys). */
+    private final Map<Object, java.util.Optional<TextDisplayLayers>> displayLayers =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    private boolean showLayers(GeyserSession session, int javaId, List<AdventureTextLayout.DisplayLayer> above)
+            throws ReflectiveOperationException {
+        java.util.Optional<TextDisplayLayers> layers = shapes(session);
+        var entity = session.getEntityCache().getEntityByJavaId(javaId);
+        if (layers.isEmpty() || entity == null) return false;
+        String locale = session.locale() == null ? "en_us" : session.locale();
+        List<TextDisplayLayers.Layer> texts = new ArrayList<>();
+        for (AdventureTextLayout.DisplayLayer layer : above) {
+            texts.add(new TextDisplayLayers.Layer(GeyserMessages.convert(layer.component(), locale, true), layer.shift()));
+        }
+        layers.get().set(entity.geyserId(), texts);
+        return true;
+    }
+
+    private java.util.Optional<TextDisplayLayers> shapes(GeyserSession session) {
+        return displayLayers.computeIfAbsent(session, ignored -> {
+            TextDisplayLayers created = new TextDisplayLayers(shape -> towardsViewer(session, shape));
+            return TextDisplayHandler.attach(session, created, shapes -> {
+                var packet = new org.cloudburstmc.protocol.bedrock.packet.DebugDrawerPacket();
+                packet.getShapes().addAll(shapes);
+                session.sendUpstreamPacket(packet);
+            }) ? java.util.Optional.of(created) : java.util.Optional.empty();
+        });
+    }
+
+    private TextDisplayState.Settings textDisplay(GeyserSession session, int javaId, ClientboundSetEntityDataPacket packet) {
+        TextDisplayState.Settings display = textDisplays.computeIfAbsent(session, ignored -> new TextDisplayState())
+                .update(javaId, packet.getMetadata());
+        if (TEXT_SHAPES) {
+            var entity = session.getEntityCache().getEntityByJavaId(javaId);
+            float depth = display.facing() ? display.depth() : 0;
+            // Without a handler yet a depth of 0 needs none.
+            if (entity != null && (depth != 0 || displayLayers.containsKey(session))) {
+                shapes(session).ifPresent(shapes -> shapes.depth(entity.geyserId(), depth));
+            }
+        }
+        return display;
+    }
+
+    /** Whether an entity's position is Java's (its feet); earlier Geyser builds add Bedrock's offset to it. */
+    private static final boolean JAVA_POSITIONS = java.util.Arrays.stream(org.geysermc.geyser.entity.type.Entity.class.getMethods())
+            .anyMatch(method -> method.getName().equals("bedrockPosition"));
+    private static final float EYES = 1.62f;
+
+    /** The unit vector from a text shape to the viewer's eyes. */
+    private static org.cloudburstmc.math.vector.Vector3f towardsViewer(GeyserSession session,
+                                                                       org.cloudburstmc.protocol.bedrock.data.debugshape.DebugShape shape) {
+        if (shape.getAttachedToEntityId() == null) return null;
+        var entity = session.getEntityCache().getEntityByGeyserId(shape.getAttachedToEntityId());
+        var player = session.getPlayerEntity();
+        // The viewer's own entity is not in the cache.
+        if (entity == null && player != null && player.geyserId() == shape.getAttachedToEntityId()) entity = player;
+        if (entity == null || player == null) return null;
+        float feet = JAVA_POSITIONS || !(entity instanceof org.geysermc.geyser.entity.type.player.PlayerEntity) ? 0 : EYES;
+        var to = player.getPosition().add(0, JAVA_POSITIONS ? EYES : 0, 0)
+                .sub(entity.getPosition().sub(0, feet, 0).add(shape.getPosition()));
+        return to.lengthSquared() < 1.0e-6f ? org.cloudburstmc.math.vector.Vector3f.UNIT_Y : to.normalize();
+    }
+
+    private static final float MOUNT_DROP = TextDisplayHandler.mountDrop();
+
+    /** Text displays that ride an entity: Java draws them at its passenger point, Geyser lower. */
+    private void mountedDisplays(GeyserSession session, ClientboundSetPassengersPacket packet) {
+        var vehicle = session.getEntityCache().getEntityByJavaId(packet.getEntityId());
+        if (vehicle == null) return;
+        for (int id : packet.getPassengerIds()) {
+            if (!(session.getEntityCache().getEntityByJavaId(id) instanceof org.geysermc.geyser.entity.type.TextDisplayEntity display)) continue;
+            float rise = MOUNT_DROP;
+            if (vehicle instanceof org.geysermc.geyser.entity.type.LivingEntity) {
+                float height = vehicle.getBoundingBoxHeight();
+                var seat = com.siberanka.twilight.integration.display.JavaSeats.of(vehicle.getEntityType().name(), height,
+                        vehicle.getJavaDefinition().height());
+                if (seat != null) rise += seat.getY() - height;
+            }
+            float blocks = rise;
+            shapes(session).ifPresent(shapes -> shapes.rise(display.geyserId(), blocks));
+        }
+    }
+
+    /** Alignment flags and line width per text display, per session (weak keys: closed sessions are released). */
+    private final Map<Object, TextDisplayState> textDisplays =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
     /**
      * Colour, overlay and last Java title of every boss bar of a session: titles arrive without the
      * style after the first packet, and a style change must re-send the title with the new marker.
      * Sessions are weak keys, so bars of closed sessions are released.
      */
     private final Map<GeyserSession, Map<java.util.UUID, BossBarState>> bossBars =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private final Map<GeyserSession, HudAnchorBars> hudAnchorBars =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
     /** Packets a rewrite asks to translate after the current one (same thread). */
     private final ThreadLocal<List<Packet>> followUps = ThreadLocal.withInitial(ArrayList::new);
@@ -209,8 +442,40 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
         String marker = "";
     }
 
+    /** The boss bar handler of each session's connection, if it takes one (weak keys). */
+    private final Map<GeyserSession, java.util.Optional<BossNameHandler>> bossHandlers =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    private boolean percentNames(GeyserSession session) {
+        return bossHandlers.getOrDefault(session, java.util.Optional.empty()).isPresent();
+    }
+
+    /** Before Geyser adds a bar, with or without a layout in the player's pack. */
+    private void beforeBossBar(GeyserSession session, TextLayoutTable table) {
+        try {
+            // Only the pack's own boss bar labels show a name as it is.
+            bossHandlers.computeIfAbsent(session, BossNameHandler::attach)
+                    .ifPresent(handler -> handler.ownLabels(table != null && table.layers(TextLayoutTable.BOSS_LAYERS)));
+            BossBarOrder.keep(session.getEntityCache());
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+            logOnce(BossBarOrder.class, failure);
+        }
+    }
+
     private ClientboundBossEventPacket bossBar(GeyserSession session, ClientboundBossEventPacket packet,
                                                TextLayoutTable table) throws ReflectiveOperationException {
+        HudAnchorBars anchors = hudAnchorBars.get(session);
+        try {
+            if (anchors != null && anchors.synthetic(packet.getUuid())) return packet;
+            if (packet.getAction() == org.geysermc.mcprotocollib.protocol.data.game.BossBarAction.REMOVE && anchors != null) {
+                followUps.get().addAll(anchors.remove(packet.getUuid()));
+            }
+            if (packet.getAction() == org.geysermc.mcprotocollib.protocol.data.game.BossBarAction.ADD && anchors != null) {
+                followUps.get().addAll(anchors.moveBehind(packet.getUuid(), packet));
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+            logOnce(HudAnchorBars.class, failure);
+        }
         Map<java.util.UUID, BossBarState> bars = bossBars.computeIfAbsent(session, ignored -> new ConcurrentHashMap<>());
         if (packet.getAction() == org.geysermc.mcprotocollib.protocol.data.game.BossBarAction.REMOVE) {
             bars.remove(packet.getUuid());
@@ -220,8 +485,7 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
         if (packet.getColor() != null) state.colour = packet.getColor().ordinal();
         if (packet.getDivision() != null) state.overlay = packet.getDivision().ordinal();
         String colour = state.colour < 0 || state.colour >= BOSS_BAR_COLOURS.size() ? "" : BOSS_BAR_COLOURS.get(state.colour);
-        String lead = table.bossBarHidden(colour) ? LayerEncoding.HIDDEN_BAR
-                : table.bossBarStyled(colour) ? LayerEncoding.styledBar(state.colour, Math.min(state.overlay, 9)) : "";
+        String lead = TextSurfaces.bossBarMarker(table, colour, state.colour, state.overlay);
         // By name: Geyser relocates Adventure on some platforms, so getTitle() cannot be linked directly.
         Object title = TextSurfaces.get(packet, "Title");
         if (title == null) {
@@ -235,16 +499,44 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
         }
         state.title = title;
         state.marker = lead;
+        if (!table.hudScreen().isEmpty()) {
+            try {
+                HudAnchorBars current = hudAnchorBars.computeIfAbsent(session, ignored -> new HudAnchorBars());
+                String locale = session.locale() == null ? "en_us" : session.locale();
+                HudAnchorBars.Split split = current.title(packet, title, table, translations(session), component -> {
+                    try {
+                        return GeyserMessages.convert(component, locale, true).length();
+                    } catch (ReflectiveOperationException failure) {
+                        throw new IllegalStateException(failure);
+                    }
+                }, bars.size() - 1);
+                Object rest = split.rest();
+                followUps.get().addAll(split.packets());
+                // A name showing an anchor's layer already starts with the anchor marker (a hidden bar's own).
+                if (split.anchored()) return TextSurfaces.with(packet, "Title", rest);
+                if (rest != null) {
+                    if (HudAnchorBars.blank(table, rest)) {
+                        // Geyser drops trailing formatting codes: a name left without text would lose its marker.
+                        return TextSurfaces.with(packet, "Title", lead.isEmpty() ? rest : AdventureTextLayout.prepend(rest, lead + " "));
+                    }
+                    // The rest (another plugin's lines merged into the HUD line) takes the usual layered layout.
+                    packet = TextSurfaces.with(packet, "Title", split.javaRest());
+                }
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+                logOnce(HudAnchorBars.class, failure);
+            }
+        }
         // Layered names start with their own marker: the HUD shows other names whole, however long.
         java.util.function.Function<List<Object>, Object> encode = layers(session, table, TextLayoutTable.BOSS_LAYERS,
-                LayerEncoding.LAYERED + lead);
+                lead);
         boolean[] layered = {false};
         java.util.function.Function<List<Object>, Object> tracked = encode == null ? null : components -> {
             Object encoded = encode.apply(components);
             layered[0] = encoded != null;
             return encoded;
         };
-        TextSurfaces.Options options = new TextSurfaces.Options(translations(session), false, tracked, 1, true);
+        TextSurfaces.Options options = new TextSurfaces.Options(translations(session), false, tracked, 1, true,
+                table.layerCount(TextLayoutTable.BOSS_LAYERS));
         ClientboundBossEventPacket laidOut = TextSurfaces.rewrite(packet, table, options, TextLayout.Mode.CENTERED, "Title");
         // Layered titles carry the marker in their first block; others get it in front.
         return lead.isEmpty() || layered[0] ? laidOut : TextSurfaces.prepend(laidOut, "Title", lead);
@@ -259,7 +551,8 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
         int lines = TextLayoutTable.ACTIONBAR_LAYERS.equals(surface) ? 2 : 1;
         Layout layout = source.layout(session);
         return new TextSurfaces.Options(translations(session), false,
-                layers(session, layout == null ? null : layout.table(), surface, ""), lines, true);
+                layers(session, layout == null ? null : layout.table(), surface, ""), lines, true,
+                layout == null || layout.table() == null ? 4 : layout.table().layerCount(surface));
     }
 
     /**
@@ -274,14 +567,27 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
         int block = LayerEncoding.BLOCK_BYTES.get(surface);
         int first = LayerEncoding.FIRST_BLOCK_BYTES.get(surface);
         int characters = bossBar ? LayerEncoding.BOSS_CHARACTERS : Integer.MAX_VALUE;
+        int spacer = current.minimumSpacer() <= 4 && current.maximumSpacer() >= 4 ? current.spacer(4) : -1;
         String locale = session.locale() == null ? "en_us" : session.locale();
         return components -> {
             try {
                 List<String> legacy = new ArrayList<>();
-                for (Object layer : components) legacy.add(GeyserMessages.convert(layer, locale, false));
-                String encoded = LayerEncoding.encode(legacy, first, block, characters, lead);
-                // Geyser escapes percent signs in boss bar names, which would move the block boundaries.
-                if (encoded == null || bossBar && encoded.indexOf('%') >= 0) return null;
+                for (Object layer : components) {
+                    // Boss bar names are white by themselves and short of characters.
+                    legacy.add(LayerEncoding.compact(GeyserMessages.convert(layer, locale, false), current::isSpacer,
+                            bossBar ? 'f' : (char) 0));
+                }
+                String encoded = bossBar
+                        ? LayerEncoding.encodeBossBar(legacy, characters, LayerEncoding.LAYERED, lead, current.layerCount(surface), spacer)
+                        : LayerEncoding.encode(legacy, first, block, characters, lead, current.layerCount(surface), spacer);
+                if (encoded == null && dump != null) {
+                    List<Integer> sizes = new ArrayList<>();
+                    for (String layer : legacy) sizes.add(LayerEncoding.bytes(layer));
+                    dump.record("LayerBytes " + surface, session.bedrockUsername(), sizes, legacy);
+                }
+                // Geyser's own limit counts the percent signs it adds; the handler takes them out again.
+                if (encoded == null || bossBar && encoded.indexOf('%') >= 0
+                        && (!percentNames(session) || BossNameHandler.escapedLength(encoded) + 2 > characters)) return null;
                 Object candidate = AdventureTextLayout.plainText(components.getFirst(), encoded);
                 return ("\u00a7r" + encoded).equals(GeyserMessages.convert(candidate, locale, true)) ? candidate : null;
             } catch (ReflectiveOperationException | RuntimeException failure) {
@@ -311,6 +617,13 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
         }
     }
 
+    private static boolean numbersJava(Path pack) throws IOException {
+        if (!Files.isRegularFile(pack)) return false;
+        try (ZipFile zip = new ZipFile(pack.toFile())) {
+            return zip.getEntry(TextLayoutTable.NUMBERS_PATH) != null;
+        }
+    }
+
     static TextLayoutTable readTable(Path pack) throws IOException {
         if (!Files.isRegularFile(pack)) return null;
         try (ZipFile zip = new ZipFile(pack.toFile())) {
@@ -324,6 +637,7 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
     }
 
     @Override public synchronized void close() {
+        if (dump != null) dump.close();
         com.siberanka.twilight.geyser.GeyserEvents.unregisterAll(registrar);
         var translators = Registries.JAVA_PACKET_TRANSLATORS.get();
         for (Surface<?> surface : surfaces.values()) {
@@ -396,6 +710,28 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
 
         @SuppressWarnings("unchecked")
         @Override public void translate(GeyserSession session, P packet) {
+            try {
+                if (packet instanceof ClientboundSystemChatPacket chat && chat.isOverlay()) {
+                    PacketTranslator<ClientboundSetActionBarTextPacket> actionBar =
+                            (PacketTranslator<ClientboundSetActionBarTextPacket>) Registries.JAVA_PACKET_TRANSLATORS.get()
+                                    .get(ClientboundSetActionBarTextPacket.class);
+                    if (actionBar != null) {
+                        // Java shows both overlays identically; Bedrock's tip adds a box and loses layers.
+                        // By name and reflection: Geyser relocates Adventure on some platforms.
+                        Object content = TextSurfaces.get(chat, "Content");
+                        for (var constructor : ClientboundSetActionBarTextPacket.class.getConstructors()) {
+                            if (constructor.getParameterCount() == 1 && content != null
+                                    && constructor.getParameterTypes()[0].isInstance(content)) {
+                                actionBar.translate(session,
+                                        (ClientboundSetActionBarTextPacket) constructor.newInstance(content));
+                                return;
+                            }
+                        }
+                    }
+                }
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+                logOnce(type, failure);
+            }
             P forwarded = packet;
             Layout layout = null;
             try {
@@ -404,11 +740,37 @@ public final class GeyserTextLayoutBridge implements AutoCloseable {
                 logOnce(LayoutSource.class, failure);
             }
             TextLayoutTable current = layout == null ? null : layout.table();
+            if (packet instanceof ClientboundBossEventPacket bar
+                    && bar.getAction() == org.geysermc.mcprotocollib.protocol.data.game.BossBarAction.ADD) {
+                beforeBossBar(session, current);
+            }
+            if (current == null && AdventureTextLayout.spriteObserver != null && CHAT.contains(type)
+                    && !(packet instanceof ClientboundSystemChatPacket chat && chat.isOverlay())) {
+                current = NO_GLYPHS;
+            }
             if (current != null) {
                 try {
-                    forwarded = rewrite.apply(session, packet, current);
+                    LAYING_OUT.set(session);
+                    try {
+                        forwarded = rewrite.apply(session, packet, current);
+                    } finally {
+                        LAYING_OUT.remove();
+                    }
                 } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
                     logOnce(type, failure);
+                }
+            } else if (layout != null && layout.numbersJava() && packet instanceof ClientboundSetObjectivePacket objective) {
+                try {
+                    forwarded = type.cast(TextSurfaces.hideNumbers(objective));
+                } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+                    logOnce(type, failure);
+                }
+            }
+            if (dump != null) {
+                try {
+                    dump.record(type.getSimpleName(), session.bedrockUsername(), packet, forwarded);
+                } catch (RuntimeException ignored) {
+                    // Capture must not affect packet translation.
                 }
             }
             ((PacketTranslator<P>) original).translate(session, forwarded);

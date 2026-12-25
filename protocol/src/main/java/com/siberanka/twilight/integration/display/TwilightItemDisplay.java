@@ -79,6 +79,9 @@ final class TwilightItemDisplay extends Entity implements DisplayFlushQueue.Targ
             // at their feet. Geyser's generic 75% mount offset places a display
             // 0.125 blocks too low, potentially sampling light inside the floor.
             position = Vector3f.from(position.getX(), vehicle.getJavaDefinition().height(), position.getZ());
+        } else if (vehicle instanceof org.geysermc.geyser.entity.type.LivingEntity) {
+            Vector3f seat = JavaSeats.of(vehicle.getEntityType().name(), vehicle.getBoundingBoxHeight(), vehicle.getJavaDefinition().height());
+            if (seat != null) position = seat;
         }
         super.setRiderSeatPosition(position);
     }
@@ -186,6 +189,17 @@ final class TwilightItemDisplay extends Entity implements DisplayFlushQueue.Targ
             }
             selected = select(bridge, session, stack, false);
             if (selected == null) bridge.unshown(session, unshownKeys(stack, false));
+            String model = DisplayItems.itemModel(stack);
+            int rgb = DisplayItems.dyedColor(stack);
+            if (selected != null && model != null && rgb >= 0 && !DisplayItems.modelBone(model)) {
+                DisplayIndex.Variant dyed = DisplayDyeVariant.find(bridge.variants(session), model, rgb);
+                if (dyed != null) {
+                    selected = dyed;
+                    tint = 0;
+                } else {
+                    bridge.unshown(session, java.util.List.of(DisplayKeys.dyed(DisplayKeys.model(model), rgb)));
+                }
+            }
         }
         show(selected);
     }
@@ -381,5 +395,15 @@ final class TwilightItemDisplay extends Entity implements DisplayFlushQueue.Targ
         sentStyle = style;
         sentTint = tint;
         return true;
+    }
+}
+
+/** Looks up a baked dye colour without requiring a display session. */
+final class DisplayDyeVariant {
+    private DisplayDyeVariant() { }
+
+    /** Finds the baked colour variant for an item model, if the pack contains it. */
+    static DisplayIndex.Variant find(DisplayIndex index, String model, int rgb) {
+        return index.models().get(DisplayKeys.dyed(model, rgb));
     }
 }

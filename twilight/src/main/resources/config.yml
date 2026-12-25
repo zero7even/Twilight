@@ -90,6 +90,9 @@ sources:
     customnameplates: auto
     betterhud: auto
     realisticseasons: auto
+    # Magic sends its pack from a web address: auto downloads that pack into plugins/Twilight/cache and checks
+    # it for changes at every build; off does neither. generated is the same as auto, contents reads nothing.
+    magic: auto
   # Datapacks of the server's worlds (custom biomes, item models and fonts).
   datapacks: true
   # More resource packs or datapacks (folders or ZIPs), relative to the server.
@@ -112,6 +115,12 @@ geyser:
   # older version, copied by hand or written by a sync tool) to plugins/Twilight/retired/, at start before
   # Geyser loads them and after every deployment. They would register items twice or send a second pack.
   retire-stale-files: true
+  # Runtime content refresh: auto uses it when the local Geyser offers it; off never uses it.
+  # Official Geyser builds do not offer it, so restart-for-item-changes still applies there.
+  runtime-refresh: auto
+  # After a refresh: notify asks Bedrock players to reconnect; reconnect disconnects them with that
+  # message; silent leaves them connected without a message.
+  runtime-refresh-players: notify
   # Geyser registers custom items only when the server starts. When a build changes them:
   #   notify     - tell the console and players with twilight.admin to restart
   #   when-empty - also restart once nobody is online (spigot.yml settings.restart-script; without
@@ -133,6 +142,11 @@ geyser:
   # players joining afterwards get without a restart) and every
   # ModelEngine and BetterModel bone; all: every custom item. A client builds every model while loading.
   item-display-variants: seen
+  # Learn custom items that players receive after the last build (plugin rewards,
+  # datapack loot) and schedule a build about a minute later, so they get Bedrock
+  # mappings without /twilight convert. Off by default. New mappings still need the
+  # restart that restart-for-item-changes describes.
+  learn-inventory-items: false
   # Custom blocks of content plugins (ItemsAdder's and CraftEngine's ores and blocks on note blocks, mushroom
   # blocks and tripwire): Bedrock shows them with their own look instead of the vanilla block, and the items
   # that place them show the block in 3D (inventory and dropped), as on Java. Geyser registers blocks when
@@ -199,6 +213,19 @@ ui:
   # bars, scoreboards, entity names and text displays (holograms). Text without
   # custom font characters passes through unchanged. Takes effect on restart.
   java-text-surfaces: true
+  # Show custom-font characters in item names and lore on Bedrock, including
+  # inventories, menus and held item names. Off by default; needs java-text-layout.
+  # Takes effect on restart.
+  java-item-text: false
+  # Show Java tab list names (with text ranks; no colours or icons, which this
+  # list cannot draw) in the Bedrock pause-screen player list. Off by default: Bedrock also suggests these names
+  # when typing commands. Needs java-text-layout. Takes effect on restart.
+  java-tab-names: false
+  # Show Java chat sprites (object components that draw a block or item
+  # texture, Minecraft 26.1+) on Bedrock. The server learns the sprites chat
+  # uses and the next pack build adds them; until then Bedrock shows the
+  # sprite name. Off by default; needs java-text-layout. Takes effect on restart.
+  java-chat-sprites: false
   # Java multiplies bitmap glyph images by the text colour, so a menu title
   # without a colour code (drawn at 0x404040) shows its images darkened. Bedrock
   # never tints resource-pack glyphs: the pack gets darkened copies of the
@@ -215,7 +242,9 @@ ui:
   java-text-layers: true
   # Bedrock draws a dark box behind every name tag. Java text displays choose
   # their own background, and nameplate plugins make it transparent and draw
-  # images instead. auto: hide the box when CustomNameplates' name tags are on;
+  # images instead. auto: hide the box when CustomNameplates' name tags are on
+  # and this server's Geyser shows text displays as name tags (2.11; newer ones
+  # draw them with their own background);
   # hidden: always hide it; bedrock: keep it. Changing it requires a rebuild.
   nametag-background: auto
   # Render Java text for Bedrock players with the resource packs' translations:
@@ -234,6 +263,13 @@ ui:
   # slots. java: the same Java layout as on desktop, so menu art fits its slots on phones too;
   # bedrock: Bedrock's own pocket screens. Needs ui.java-container-layout; changing it needs a rebuild.
   pocket-container-layout: java
+  # Red score numbers on the Bedrock sidebar: shown (Bedrock's default), hidden (never), java
+  # (hidden where Java hides them: objectives with a blank or fixed number format).
+  # java needs ui.java-text-surfaces. Changes need a rebuild.
+  scoreboard-numbers: shown
+  # Sidebar width: bedrock (Bedrock cuts the title at 170 and lines at 100 pixels with "...")
+  # or java (no cut; the sidebar grows like on Java). Changes need a rebuild.
+  sidebar-width: bedrock
 
 world:
   # Geyser shows biomes it does not know (datapack biomes such as Terralith or

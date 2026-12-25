@@ -25,6 +25,10 @@ import java.util.TreeMap;
 public final class TextLayoutTable {
     /** Pack path of the serialized table. */
     public static final String PATH = "twilight/text-layout.json";
+    /** In a pack without a table: its scoreboard hides the numbers of marked objectives. */
+    public static final String NUMBERS_PATH = "twilight/scoreboard-numbers.json";
+    /** Marker for objectives whose sidebar numbers are hidden. */
+    public static final String SCOREBOARD_NUMBERS_HIDDEN = "\u00a7o\u00a7k\u00a7r";
     /** With Twilight's chest UI, the Bedrock title label starts this many GUI units left of Java's title origin. */
     public static final int ORIGIN = 256;
     public static final String DEFAULT_FONT = "minecraft:default";
@@ -48,12 +52,16 @@ public final class TextLayoutTable {
     private final int containerOrigin;
     private final Map<Integer, Float> textAdvances;
     private final Map<Integer, Integer> shades;
+    private Map<String, Map<Integer, Integer>> hudAnchors = Map.of();
+    private Map<Integer, double[]> hudScreen = Map.of();
     private final java.util.Set<String> layerSurfaces;
+    private Map<String, Integer> layerCounts = Map.of();
     private Map<String, Integer> nativeFonts = Map.of();
     private java.util.Set<String> hiddenBossBars = java.util.Set.of();
     private java.util.Set<String> styledBossBars = java.util.Set.of();
     private boolean pocketJavaLayout;
     private boolean plainTitles;
+    private boolean scoreboardNumbersJava;
     /**
      * UTF-8 size of the plain title block: with {@link #plainTitles} the chest UI shows the first this many bytes of
      * a title in a label at Java's title position and the rest in the labels {@link #ORIGIN} units left of it. A
@@ -111,9 +119,14 @@ public final class TextLayoutTable {
 
     /** Same metrics for a pack whose chest title label does (or does not) start left of Java's origin. */
     public TextLayoutTable withContainerOrigin(int origin) {
-        return new TextLayoutTable(fonts, spacerFirst, spacerCount, origin, textAdvances, shades, layerSurfaces)
+        TextLayoutTable copy = new TextLayoutTable(fonts, spacerFirst, spacerCount, origin, textAdvances, shades, layerSurfaces)
                 .withNativeFonts(nativeFonts).withHiddenBossBars(hiddenBossBars)
-                .withStyledBossBars(styledBossBars).withPocketJavaLayout(pocketJavaLayout).withPlainTitles(plainTitles);
+                .withStyledBossBars(styledBossBars).withPocketJavaLayout(pocketJavaLayout).withPlainTitles(plainTitles)
+                .withScoreboardNumbersJava(scoreboardNumbersJava);
+        copy.layerCounts = layerCounts;
+        copy.hudAnchors = hudAnchors;
+        copy.hudScreen = hudScreen;
+        return copy;
     }
 
     /** Same metrics for a pack whose chest UI shows titles without custom characters in a label of their own. */
@@ -141,9 +154,18 @@ public final class TextLayoutTable {
 
     /** Same metrics for a pack whose UI shows layered text on these surfaces. */
     public TextLayoutTable withLayers(java.util.Set<String> surfaces) {
-        return new TextLayoutTable(fonts, spacerFirst, spacerCount, containerOrigin, textAdvances, shades, surfaces)
+        TextLayoutTable copy = new TextLayoutTable(fonts, spacerFirst, spacerCount, containerOrigin, textAdvances, shades, surfaces)
                 .withNativeFonts(nativeFonts).withHiddenBossBars(hiddenBossBars)
-                .withStyledBossBars(styledBossBars).withPocketJavaLayout(pocketJavaLayout).withPlainTitles(plainTitles);
+                .withStyledBossBars(styledBossBars).withPocketJavaLayout(pocketJavaLayout).withPlainTitles(plainTitles)
+                .withScoreboardNumbersJava(scoreboardNumbersJava);
+        Map<String, Integer> counts = new TreeMap<>();
+        for (String surface : surfaces) {
+            if (LayerEncoding.layers(surface) != 4) counts.put(surface, LayerEncoding.layers(surface));
+        }
+        copy.layerCounts = Map.copyOf(counts);
+        copy.hudAnchors = hudAnchors;
+        copy.hudScreen = hudScreen;
+        return copy;
     }
 
     /**
@@ -160,7 +182,38 @@ public final class TextLayoutTable {
         copy.styledBossBars = styledBossBars;
         copy.pocketJavaLayout = pocketJavaLayout;
         copy.plainTitles = plainTitles;
+        copy.scoreboardNumbersJava = scoreboardNumbersJava;
+        copy.layerCounts = layerCounts;
+        copy.hudAnchors = hudAnchors;
+        copy.hudScreen = hudScreen;
         return copy;
+    }
+
+    /** Returns a copy with glyph anchor identifiers and their screen coordinates. */
+    public TextLayoutTable withHudAnchors(Map<String, Map<Integer, Integer>> glyphAnchors, Map<Integer, double[]> screen) {
+        TextLayoutTable copy = withNativeFonts(nativeFonts);
+        Map<String, Map<Integer, Integer>> anchors = new TreeMap<>();
+        glyphAnchors.forEach((font, entries) -> anchors.put(font, Collections.unmodifiableMap(new TreeMap<>(entries))));
+        copy.hudAnchors = Collections.unmodifiableMap(anchors);
+        Map<Integer, double[]> screens = new TreeMap<>();
+        screen.forEach((id, values) -> {
+            if (values.length != 5) throw new IllegalArgumentException("HUD screen values must have five elements");
+            screens.put(id, values.clone());
+        });
+        copy.hudScreen = Collections.unmodifiableMap(screens);
+        return copy;
+    }
+
+    /** Returns the glyph's screen anchor identifier, or -1 when absent. */
+    public int hudAnchor(String font, int codePoint) {
+        return hudAnchors.getOrDefault(font == null ? DEFAULT_FONT : font, Map.of()).getOrDefault(codePoint, -1);
+    }
+
+    /** Returns the screen parameters for each anchor. */
+    public Map<Integer, double[]> hudScreen() {
+        Map<Integer, double[]> copy = new TreeMap<>();
+        hudScreen.forEach((id, values) -> copy.put(id, values.clone()));
+        return Collections.unmodifiableMap(copy);
     }
 
     /** Same metrics plus the boss bar colours the Java packs draw transparent (lower-case Java names). */
@@ -169,6 +222,16 @@ public final class TextLayoutTable {
         copy.hiddenBossBars = java.util.Set.copyOf(colours);
         return copy;
     }
+
+    /** Same metrics with Java scoreboard number visibility enabled or disabled. */
+    public TextLayoutTable withScoreboardNumbersJava(boolean value) {
+        TextLayoutTable copy = withNativeFonts(nativeFonts);
+        copy.scoreboardNumbersJava = value;
+        return copy;
+    }
+
+    /** Whether objective formats control sidebar number visibility. */
+    public boolean scoreboardNumbersJava() { return scoreboardNumbersJava; }
 
     /** Same metrics plus the boss bar colours the generated HUD draws with the packs' sprites. */
     public TextLayoutTable withStyledBossBars(java.util.Set<String> colours) {
@@ -199,6 +262,10 @@ public final class TextLayoutTable {
     public static final String CHEST_LAYERS = "chest";
     /** The action bar of the generated HUD. */
     public static final String ACTIONBAR_LAYERS = "actionbar";
+    /** Layered title surface. */
+    public static final String TITLE_LAYERS = "title";
+    /** Layered subtitle surface. */
+    public static final String SUBTITLE_LAYERS = "subtitle";
     /** Boss bar names of the generated HUD. */
     public static final String BOSS_LAYERS = "boss";
     /** Version of the layered UI contract; 2 adds {@link LayerEncoding#LAYERED} boss names. */
@@ -207,6 +274,11 @@ public final class TextLayoutTable {
     /** Whether the pack's UI shows layered text on a surface. */
     public boolean layers(String surface) {
         return layerSurfaces.contains(surface);
+    }
+
+    /** Number of labels advertised by the pack, or four for older packs. */
+    public int layerCount(String surface) {
+        return layerCounts.getOrDefault(surface, 4);
     }
 
     /** The darkened copy of a Bedrock glyph for uncoloured container titles, or -1. */
@@ -288,6 +360,7 @@ public final class TextLayoutTable {
             new java.util.TreeSet<>(hiddenBossBars).forEach(hidden::add);
             root.add("hidden_boss_bars", hidden);
         }
+        if (scoreboardNumbersJava) root.addProperty("scoreboard_numbers", "java");
         if (!styledBossBars.isEmpty()) {
             JsonArray styled = new JsonArray();
             new java.util.TreeSet<>(styledBossBars).forEach(styled::add);
@@ -304,6 +377,11 @@ public final class TextLayoutTable {
             new java.util.TreeSet<>(layerSurfaces).forEach(surface -> layers.addProperty(surface,
                     LayerEncoding.BLOCK_BYTES.get(surface)));
             root.add("layers", layers);
+            JsonObject counts = new JsonObject();
+            new java.util.TreeSet<>(layerSurfaces).forEach(surface -> {
+                if (layerCounts.containsKey(surface)) counts.addProperty(surface, layerCounts.get(surface));
+            });
+            if (!counts.isEmpty()) root.add("layer_counts", counts);
             root.addProperty("layer_format", LAYER_FORMAT);
         }
         if (pocketJavaLayout) root.addProperty("pocket_layout", "java");
@@ -313,6 +391,25 @@ public final class TextLayoutTable {
             shades.forEach((glyph, copy) ->
                     shaded.addProperty(Integer.toHexString(glyph).toUpperCase(java.util.Locale.ROOT), copy));
             root.add("shades", shaded);
+        }
+        if (!hudAnchors.isEmpty()) {
+            JsonObject anchors = new JsonObject();
+            hudAnchors.forEach((font, entries) -> {
+                JsonObject values = new JsonObject();
+                entries.forEach((codePoint, id) -> values.addProperty(
+                        Integer.toHexString(codePoint).toUpperCase(java.util.Locale.ROOT), id));
+                anchors.add(font, values);
+            });
+            root.add("hud_anchors", anchors);
+        }
+        if (!hudScreen.isEmpty()) {
+            JsonObject screen = new JsonObject();
+            hudScreen.forEach((id, values) -> {
+                JsonArray array = new JsonArray();
+                for (double value : values) array.add(value);
+                screen.add(Integer.toString(id), array);
+            });
+            root.add("hud_screen", screen);
         }
         return root;
     }
@@ -364,11 +461,43 @@ public final class TextLayoutTable {
         if (root.has("native_fonts")) {
             for (var entry : root.getAsJsonObject("native_fonts").entrySet()) nativeFonts.put(entry.getKey(), entry.getValue().getAsInt());
         }
-        return new TextLayoutTable(fonts, root.get("spacer_first").getAsInt(), root.get("spacer_count").getAsInt(),
+        TextLayoutTable result = new TextLayoutTable(fonts, root.get("spacer_first").getAsInt(), root.get("spacer_count").getAsInt(),
                 origin, text, shades, layerSurfaces).withNativeFonts(nativeFonts)
                 .withHiddenBossBars(colours(root, "hidden_boss_bars")).withStyledBossBars(colours(root, "styled_boss_bars"))
+                .withScoreboardNumbersJava(root.has("scoreboard_numbers") && "java".equals(root.get("scoreboard_numbers").getAsString()))
                 .withPocketJavaLayout(root.has("pocket_layout") && "java".equals(root.get("pocket_layout").getAsString()))
                 .withPlainTitles(root.has("plain_titles") && root.get("plain_titles").getAsInt() == PLAIN_TITLE_BYTES);
+        Map<String, Integer> counts = new TreeMap<>();
+        if (root.has("layer_counts") && root.get("layer_counts").isJsonObject()) {
+            for (var entry : root.getAsJsonObject("layer_counts").entrySet()) {
+                int count = entry.getValue().getAsInt();
+                // The pack's own UI has this many labels; more than the generator ever writes is a damaged table.
+                if (layerSurfaces.contains(entry.getKey()) && count >= 1 && count <= LayerEncoding.layers(entry.getKey()))
+                    counts.put(entry.getKey(), count);
+            }
+        }
+        result.layerCounts = Map.copyOf(counts);
+        Map<String, Map<Integer, Integer>> hudAnchors = new TreeMap<>();
+        if (root.has("hud_anchors")) {
+            root.getAsJsonObject("hud_anchors").entrySet().forEach(font -> {
+                Map<Integer, Integer> entries = new TreeMap<>();
+                font.getValue().getAsJsonObject().entrySet().forEach(entry ->
+                        entries.put(Integer.parseInt(entry.getKey(), 16), entry.getValue().getAsInt()));
+                hudAnchors.put(font.getKey(), entries);
+            });
+        }
+        Map<Integer, double[]> hudScreen = new TreeMap<>();
+        if (root.has("hud_screen")) {
+            root.getAsJsonObject("hud_screen").entrySet().forEach(entry -> {
+                JsonArray values = entry.getValue().getAsJsonArray();
+                if (values.size() != 5) throw new IllegalArgumentException("HUD screen values must have five elements");
+                double[] screen = new double[5];
+                for (int i = 0; i < screen.length; i++) screen[i] = values.get(i).getAsDouble();
+                hudScreen.put(Integer.parseInt(entry.getKey()), screen);
+            });
+        }
+        result = result.withHudAnchors(hudAnchors, hudScreen);
+        return result;
     }
 
     private static java.util.Set<String> colours(JsonObject root, String key) {

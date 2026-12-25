@@ -186,6 +186,46 @@ class JavaContainerUiTest {
         }
     }
 
+    @Test
+    void javaScoreboardNumbersNeedNoCustomFonts() throws Exception {
+        Path source = root.resolve("source");
+        Files.createDirectories(source);
+        ContentSource pack = new ContentSource("test", ContentSource.Kind.RESOURCE_PACK, source, 1);
+        for (String mode : List.of("java", "hidden", "shown")) {
+            Path built = new BedrockPackCompiler(root.resolve(mode), config(true)).withScoreboardNumbers(mode)
+                    .build(List.of(pack), List.of()).outputDirectory().resolve("pack.zip");
+            try (ZipFile zip = new ZipFile(built.toFile())) {
+                assertNull(zip.getEntry("twilight/text-layout.json"), "no custom font, no other text changes");
+                assertEquals(mode.equals("java"), zip.getEntry("twilight/scoreboard-numbers.json") != null);
+                assertEquals(!mode.equals("shown"), zip.getEntry("ui/scoreboards.json") != null);
+            }
+        }
+    }
+
+    @Test
+    void hudScreenClearsTheActionBarBackdropWithoutCustomFonts() throws Exception {
+        Path source = root.resolve("source");
+        Files.createDirectories(source);
+        ContentSource pack = new ContentSource("test", ContentSource.Kind.RESOURCE_PACK, source, 1);
+
+        Path enabled = new BedrockPackCompiler(root.resolve("enabled"), config(true))
+                .build(List.of(pack), List.of()).outputDirectory();
+        try (ZipFile zip = new ZipFile(enabled.resolve("pack.zip").toFile())) {
+            assertNotNull(zip.getEntry(JavaHudUi.PATH));
+            assertNotNull(zip.getEntry(JavaHudUi.CLEAR_TEXTURE + ".png"));
+        }
+
+        TwilightConfig layersOff = new TwilightConfig(false, true, false, false, 40, 100, 10_000_000, 1000,
+                false, false, List.of(), "auto", false, false, 3, true, true, true, true, true, true,
+                false, "auto", java.util.Map.of(), true, true);
+        Path disabled = new BedrockPackCompiler(root.resolve("disabled"), layersOff)
+                .build(List.of(pack), List.of()).outputDirectory();
+        try (ZipFile zip = new ZipFile(disabled.resolve("pack.zip").toFile())) {
+            assertNull(zip.getEntry(JavaHudUi.PATH));
+            assertNull(zip.getEntry(JavaHudUi.CLEAR_TEXTURE + ".png"));
+        }
+    }
+
     /**
      * Bedrock's pocket profile (phones) shows chests in two columns with the title in a header bar, so a Java menu
      * image lands behind the slot panel. The pocket variables pick the desktop panel instead, keeping every

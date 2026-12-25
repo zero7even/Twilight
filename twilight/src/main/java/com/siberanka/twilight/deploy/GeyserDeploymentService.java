@@ -132,11 +132,19 @@ public final class GeyserDeploymentService {
         }
     }
 
+    /** The requested snapshot does not exist: a wrong request, not a failure of the deployment. */
+    public static final class UnavailableSnapshotException extends IOException {
+        UnavailableSnapshotException(String message) { super(message); }
+    }
+
     public DeploymentResult rollback(int index) throws IOException {
         lock.lock();
         try {
             List<Path> snapshots = snapshots();
-            if (index < 1 || index > snapshots.size()) throw new IOException("Rollback index must be between 1 and " + snapshots.size());
+            if (snapshots.isEmpty()) throw new UnavailableSnapshotException("There is no earlier deployment to roll back to");
+            if (index < 1 || index > snapshots.size()) {
+                throw new UnavailableSnapshotException("Rollback index must be between 1 and " + snapshots.size());
+            }
             Path geyser = resolveGeyserDirectory();
             captureStartupMappings(geyser);
             Path selected = snapshots.get(index - 1);
@@ -169,6 +177,38 @@ public final class GeyserDeploymentService {
      */
     public void liveDisplayVariants(boolean live) {
         liveDisplayVariants = live;
+    }
+
+    /** Captures the deployed registration mappings for a refresh request. */
+    public Map<Path, Map<String, String>> registrationState() throws IOException {
+        lock.lock();
+        try {
+            Path geyser = resolveGeyserDirectory();
+            return Map.of(geyser, mappingHashes(geyser));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Records the mappings published by Geyser as the comparison baseline. */
+    public void registered(Map<Path, Map<String, String>> state) {
+        lock.lock();
+        try {
+            state.forEach((path, hashes) -> startupMappings.put(path, Map.copyOf(hashes)));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Whether the deployed mappings differ from those Geyser registered. */
+    public boolean registrationPending() throws IOException {
+        lock.lock();
+        try {
+            Path geyser = resolveGeyserDirectory();
+            return startupMappings.containsKey(geyser) && mappingsChanged(geyser);
+        } finally {
+            lock.unlock();
+        }
     }
 
     private boolean mappingsChanged(Path geyser) throws IOException {

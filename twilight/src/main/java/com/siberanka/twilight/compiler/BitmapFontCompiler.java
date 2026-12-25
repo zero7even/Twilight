@@ -8,7 +8,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.siberanka.twilight.source.ResourceIndex;
+import com.siberanka.twilight.text.HeadSprites;
 import com.siberanka.twilight.text.TextLayoutTable;
+import com.siberanka.twilight.text.SpriteFonts;
 
 import java.awt.AlphaComposite;
 import java.awt.Graphics2D;
@@ -61,10 +63,15 @@ final class BitmapFontCompiler {
     private final boolean vanillaOverride;
     private final boolean textLayout;
     private final boolean shadedCopies;
+    private HudShader hudShader;
+    private final Map<String, Map<Integer, Integer>> hudAnchors = new TreeMap<>();
+    private int hudAnchorCount;
     private final Map<String, ProblemBucket> problemGroups = new LinkedHashMap<>();
     // Content Java itself rejects: Bedrock already matches Java, so it is reported without failing a build.
     private final Map<String, ProblemBucket> noticeGroups = new LinkedHashMap<>();
     private final Map<Integer, Glyph> glyphs = new LinkedHashMap<>();
+    // Java advances of characters drawn from Java's font sheets that the pack itself ships (legacy unicode pages).
+    private final Map<Integer, Float> sheetTextAdvances = new HashMap<>();
     private final Map<String, Map<Integer, Object>> layoutSources = new TreeMap<>();
     private final List<AliasRequest> aliasRequests = new ArrayList<>();
     private final Set<String> nonBmpGlyphs = new HashSet<>();
@@ -75,6 +82,20 @@ final class BitmapFontCompiler {
     private final Map<String, Integer> nativeFonts = new HashMap<>();
     private final Set<String> mixedNativeFonts = new HashSet<>();
     private int namedGlyphs;
+    private List<String> sprites = List.of();
+    private java.util.function.Function<String, BufferedImage> headSkins = ignored -> null;
+    private final Map<String, BufferedImage> generatedTextures = new HashMap<>();
+
+    /** Skins for chat player heads, by head ({@code n/<name>}, {@code u/<uuid>} or {@code t/<hash>}); null when unknown. */
+    BitmapFontCompiler withHeadSkins(java.util.function.Function<String, BufferedImage> skins) {
+        headSkins = skins == null ? ignored -> null : skins;
+        return this;
+    }
+
+    BitmapFontCompiler withSprites(java.util.Collection<String> keys) {
+        sprites = keys == null ? List.of() : keys.stream().filter(java.util.Objects::nonNull).sorted().toList();
+        return this;
+    }
 
     BitmapFontCompiler(ResourceIndex resources, VanillaAssetCache vanillaAssets) {
         this(resources, vanillaAssets, false);
@@ -116,9 +137,22 @@ final class BitmapFontCompiler {
     }
 
     Result compile(Map<String, byte[]> packFiles) throws IOException {
+        // Minecraft 26.2 renamed the text shader from rendertype_text to text.
+        List<ResourceIndex.Asset> shaders = new ArrayList<>();
+        for (String shaderPath : List.of("assets/minecraft/shaders/core/text.vsh",
+                "assets/minecraft/shaders/core/rendertype_text.vsh")) {
+            resources.find(shaderPath).ifPresent(shaders::add);
+            resources.paths().stream().filter(path -> path.endsWith("/" + shaderPath)).sorted(java.util.Comparator.reverseOrder())
+                    .forEach(path -> resources.find(path).ifPresent(shaders::add));
+        }
+        for (ResourceIndex.Asset asset : shaders) {
+            if (asset.size() > 65536) continue;
+            hudShader = HudShader.parse(asset.readUtf8());
+            if (hudShader != null) break;
+        }
         List<String> definitions = resources.paths().stream().map(BitmapFontCompiler::fontIdentifier)
                 .filter(java.util.Objects::nonNull).sorted().toList();
-        if (definitions.isEmpty()) return new Result(0, 0, 0, 0, 0, 0, null, List.of(), List.of());
+        if (definitions.isEmpty() && sprites.isEmpty()) return new Result(0, 0, 0, 0, 0, 0, null, List.of(), List.of());
 
         Set<String> defaultClosure = new HashSet<>();
         if (definitions.contains("minecraft:default")) {
@@ -134,6 +168,10 @@ final class BitmapFontCompiler {
             Map<Integer, Object> contextual = new LinkedHashMap<>();
             readFont(identifier, new HashSet<>(), new HashSet<>(), contextual);
             mergeNamedFont(identifier, contextual);
+        }
+        if (sprites.size() > 512) notice("chat sprite limit of 512 exceeded", "remaining keys ignored");
+        for (String key : sprites.subList(0, Math.min(512, sprites.size()))) {
+            readSprite(key);
         }
 
         boolean layoutActive = textLayout && !layoutSources.isEmpty();
@@ -160,7 +198,9 @@ final class BitmapFontCompiler {
         TextLayoutTable table = null;
         if (layoutActive) {
             packFiles.put("font/glyph_%02X.png".formatted(spacerPage), TextureSet.png(spacerPage()));
-            table = layoutTable(wide, shades, ink, spacerPage << 8, vanillaTextAdvances());
+            Map<Integer, Float> textAdvances = new TreeMap<>(sheetTextAdvances);
+            textAdvances.putAll(vanillaTextAdvances());
+            table = layoutTable(wide, shades, ink, spacerPage << 8, textAdvances);
             packFiles.put(TextLayoutTable.PATH, table.toJson().toString().getBytes(StandardCharsets.UTF_8));
         }
         List<String> problems = new ArrayList<>(problemGroups.entrySet().stream()
@@ -174,6 +214,99 @@ final class BitmapFontCompiler {
                 .map(entry -> entry.getValue().format(entry.getKey())).toList();
         return new Result(direct, pages.size(), vanillaFallbackTextures.size(), namedFonts, namedGlyphs,
                 aliases.size(), table, List.copyOf(problems), notices);
+    }
+
+    private void readSprite(String key) {
+        try {
+            int separator = key.indexOf('|');
+            if (separator < 0 || separator != key.lastIndexOf('|')) return;
+            String atlas = key.substring(0, separator);
+            String sprite = key.substring(separator + 1);
+            String font = SpriteFonts.font(atlas, sprite);
+            String normalized = SpriteFonts.key(atlas, sprite);
+            if (font == null || normalized == null) return;
+            if (atlas.equals(HeadSprites.ATLAS)) {
+                HeadSprites.Head head = HeadSprites.parse(normalized.substring(normalized.indexOf('|') + 1));
+                if (head == null) {
+                    notice("chat sprite skipped", key);
+                    return;
+                }
+                BufferedImage skin = headSkins.apply(head.kind() + "/" + head.value());
+                if (skin == null || skin.getWidth() != 64 || (skin.getHeight() != 64 && skin.getHeight() != 32)) {
+                    notice("chat player head skin unavailable", key);
+                    return;
+                }
+                // Java draws the base face opaque and, for legacy 64x32 skins, drops a hat layer that has no
+                // see-through pixel at all (old skins filled it with solid colour).
+                boolean drawHat = head.hat() && !(skin.getHeight() == 32 && opaque(skin, 32, 0, 32, 32));
+                BufferedImage face = new BufferedImage(8, 8, BufferedImage.TYPE_INT_ARGB);
+                for (int y = 0; y < 8; y++) {
+                    for (int x = 0; x < 8; x++) {
+                        int pixel = skin.getRGB(8 + x, 8 + y) | 0xFF000000;
+                        if (drawHat) {
+                            int hat = skin.getRGB(40 + x, 8 + y);
+                            if ((hat >>> 24) != 0) pixel = hat;
+                        }
+                        face.setRGB(x, y, pixel);
+                    }
+                }
+                String file = "twilight:font/heads/" + head.kind() + "_" + head.value()
+                        + (head.hat() ? "_hat" : "") + ".png";
+                generatedTextures.put(identifier(file, "minecraft"), face);
+                JsonObject provider = new JsonObject();
+                provider.addProperty("type", "bitmap");
+                provider.addProperty("file", file);
+                provider.addProperty("ascent", 7);
+                provider.addProperty("height", 8);
+                var chars = new com.google.gson.JsonArray();
+                chars.add("\uFFFC");
+                provider.add("chars", chars);
+                Map<Integer, Object> contextual = new LinkedHashMap<>();
+                readBitmap(font, provider, contextual);
+                mergeNamedFont(font, contextual);
+                return;
+            }
+            String file = normalized.substring(normalized.indexOf('|') + 1) + ".png";
+            String path = texturePath(file);
+            if (!resources.findAll(path + ".mcmeta").isEmpty()) {
+                notice("chat sprite skipped", key);
+                return;
+            }
+            BufferedImage image = null;
+            for (ResourceIndex.Asset asset : resources.findAll(path)) {
+                try {
+                    image = PngImages.read(asset.readBytes());
+                    if (image != null) break;
+                } catch (IOException ignored) {
+                    // A lower-priority pack may contain a usable texture.
+                }
+            }
+            if (image == null && file.startsWith("minecraft:") && vanillaAssets != null) {
+                if (vanillaAssets.readTexture(path + ".mcmeta").isPresent()) {
+                    notice("chat sprite skipped", key);
+                    return;
+                }
+                var bytes = vanillaAssets.readTexture(path);
+                if (bytes.isPresent()) image = PngImages.read(bytes.get());
+            }
+            if (image == null || image.getWidth() != image.getHeight()) {
+                notice("chat sprite skipped", key);
+                return;
+            }
+            JsonObject provider = new JsonObject();
+            provider.addProperty("type", "bitmap");
+            provider.addProperty("file", file);
+            provider.addProperty("ascent", 7);
+            provider.addProperty("height", 8);
+            var chars = new com.google.gson.JsonArray();
+            chars.add("\uFFFC");
+            provider.add("chars", chars);
+            Map<Integer, Object> contextual = new LinkedHashMap<>();
+            readBitmap(font, provider, contextual);
+            mergeNamedFont(font, contextual);
+        } catch (IOException | RuntimeException failure) {
+            notice("chat sprite skipped", key);
+        }
     }
 
     private void readFont(String identifier, Set<String> active, Set<String> closure,
@@ -321,12 +454,17 @@ final class BitmapFontCompiler {
                 Integer previous = nativeFonts.putIfAbsent(font, shift);
                 if (previous != null && previous != shift) mixedNativeFonts.add(font);
             }
+            if (textLayout && integer(provider, "height", 8) == vanillaHeight) {
+                collectSheetTextAdvances(textureIdentifier, chars, vanillaHeight);
+            }
             return;
         }
         String texturePath = texturePath(textureIdentifier);
-        List<ResourceIndex.Asset> textureAssets = resources.findAll(texturePath);
+        BufferedImage generated = generatedTextures.get(textureIdentifier);
+        List<ResourceIndex.Asset> textureAssets = generated == null ? resources.findAll(texturePath) : List.of();
         BufferedImage image = null;
         IOException lastFailure = null;
+        if (generated != null) image = generated;
         for (ResourceIndex.Asset textureAsset : textureAssets) {
             try {
                 image = PngImages.read(textureAsset.readBytes());
@@ -381,6 +519,8 @@ final class BitmapFontCompiler {
         }
         int declaredHeight = integer(provider, "height", 8);
         int declaredAscent = integer(provider, "ascent", declaredHeight);
+        HudShader.Decoded decoded = textLayout && hudShader != null ? hudShader.decode(declaredAscent) : null;
+        int effectiveAscent = decoded == null ? declaredAscent : decoded.ascent();
         float scale = declaredHeight / (float) cellHeight;
         if (declaredHeight < 1 && textLayout) {
             // Java's negative-space idiom: a negative height yields a negative advance and
@@ -395,12 +535,15 @@ final class BitmapFontCompiler {
             }
             return;
         }
-        if (declaredHeight < 1 || declaredAscent > declaredHeight) {
+        // A shader-placed glyph is drawn relative to its screen anchor, so its decoded ascent may exceed its height.
+        if (declaredHeight < 1 || decoded == null && effectiveAscent > declaredHeight) {
             unsupportedBaselineProviders.add(providerKey);
             return;
         }
         double displayWidth = cellWidth * (declaredHeight / (double) cellHeight);
-        boolean offScreen = 7 - declaredAscent > OFF_SCREEN || 7 - declaredAscent + declaredHeight < -OFF_SCREEN;
+        boolean offScreen = decoded == null
+                ? 7 - declaredAscent > OFF_SCREEN || 7 - declaredAscent + declaredHeight < -OFF_SCREEN
+                : 7L - effectiveAscent > OFF_SCREEN || 7L - effectiveAscent + declaredHeight < -OFF_SCREEN;
         if (displayWidth > maxCell || offScreen) {
             // Bedrock cannot draw these. Java's transparent or off-screen ones only advance the pen.
             boolean visible = false;
@@ -442,7 +585,15 @@ final class BitmapFontCompiler {
                     continue;
                 }
                 Glyph glyph = new Glyph(codePoint, image, column * cellWidth, row * cellHeight,
-                        cellWidth, cellHeight, declaredHeight, declaredAscent, MIN_CELL_SIZE, advance);
+                        cellWidth, cellHeight, declaredHeight, effectiveAscent, MIN_CELL_SIZE, advance);
+                if (decoded != null) {
+                    Map<Integer, Integer> entries = hudAnchors.get(font);
+                    if (entries != null && entries.containsKey(codePoint)) entries.put(codePoint, decoded.id());
+                    else if (hudAnchorCount < 65536) {
+                        hudAnchors.computeIfAbsent(font, ignored -> new TreeMap<>()).put(codePoint, decoded.id());
+                        hudAnchorCount++;
+                    }
+                }
                 int requiredCellSize = minimumCellSize(glyph, displayWidth, maxCell);
                 if (requiredCellSize == 0 && maxCell < MAX_CELL_SIZE) {
                     Glyph moved = moveIntoCell(glyph, maxCell);
@@ -462,6 +613,47 @@ final class BitmapFontCompiler {
                 }
                 target.put(codePoint, glyph.withCellSize(requiredCellSize));
             }
+        }
+    }
+
+    private void collectSheetTextAdvances(String textureIdentifier, JsonElement chars, int height) {
+        try {
+            String path = texturePath(textureIdentifier);
+            BufferedImage image = null;
+            for (ResourceIndex.Asset asset : resources.findAll(path)) {
+                try {
+                    image = PngImages.read(asset.readBytes());
+                    if (image != null) break;
+                } catch (IOException | RuntimeException ignored) {
+                    // Another asset or the vanilla cache may still contain the sheet.
+                }
+            }
+            if (image == null && textureIdentifier.startsWith("minecraft:") && vanillaAssets != null) {
+                var bytes = vanillaAssets.readTexture(path);
+                if (bytes.isPresent()) image = PngImages.read(bytes.get());
+            }
+            if (image == null) return;
+            List<String> rows = new ArrayList<>();
+            chars.getAsJsonArray().forEach(row -> rows.add(row.getAsString()));
+            if (rows.isEmpty()) return;
+            int columns = gridColumns(rows);
+            if (columns < 1) return;
+            int cellWidth = Math.floorDiv(image.getWidth(), columns);
+            int cellHeight = Math.floorDiv(image.getHeight(), rows.size());
+            if (cellWidth < 1 || cellHeight < 1) return;
+            float scale = height / (float) cellHeight;
+            for (int row = 0; row < rows.size() && row < image.getHeight() / cellHeight; row++) {
+                int[] codePoints = rows.get(row).codePoints().toArray();
+                for (int column = 0; column < codePoints.length && column < columns
+                        && column < image.getWidth() / cellWidth; column++) {
+                    int codePoint = codePoints[column];
+                    if (codePoint == 0) continue;
+                    int actual = actualWidth(image, column * cellWidth, row * cellHeight, cellWidth, cellHeight);
+                    sheetTextAdvances.putIfAbsent(codePoint, (float) javaAdvance(actual, scale));
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Unavailable sheet metrics remain unknown.
         }
     }
 
@@ -572,6 +764,7 @@ final class BitmapFontCompiler {
         Map<Integer, Integer> allocated = new HashMap<>();
         if (aliasRequests.isEmpty()) return allocated;
         Map<GlyphKey, Integer> shared = new HashMap<>();
+        List<Integer> placed = new ArrayList<>();
         Set<Integer> reserved = new HashSet<>(Set.of(spacerPage));
         List<AliasRequest> ordered = new ArrayList<>(aliasRequests);
         ordered.sort(Comparator.comparingInt((AliasRequest request) -> -request.glyph().cellSize())
@@ -599,11 +792,60 @@ final class BitmapFontCompiler {
             }
             int codePoint = page << 8 | slot++;
             glyphs.put(codePoint, request.glyph().withCodePoint(codePoint));
+            placed.add(codePoint);
             allocated.put(codePoint, request.codePoint());
             shared.put(key, codePoint);
             request.bedrock = codePoint;
         }
-        if (overflow > 0) problem("glyph aliases exceed Bedrock's private-use pages", overflow + " glyphs");
+        if (overflow > 0) {
+            placed.forEach(glyphs::remove);
+            aliasRequests.forEach(request -> request.bedrock = -1);
+            allocated = new HashMap<>();
+            shared.clear();
+            reserved = new HashSet<>(Set.of(spacerPage));
+            Map<String, List<AliasRequest>> fonts = new TreeMap<>();
+            for (AliasRequest request : ordered) {
+                fonts.computeIfAbsent(request.font(), ignored -> new ArrayList<>()).add(request);
+            }
+            Map<String, Set<GlyphKey>> keys = new HashMap<>();
+            fonts.forEach((font, requests) -> {
+                Set<GlyphKey> distinct = new HashSet<>();
+                requests.forEach(request -> distinct.add(GlyphKey.of(request.glyph())));
+                keys.put(font, distinct);
+            });
+            List<String> fontOrder = new ArrayList<>(fonts.keySet());
+            fontOrder.sort(Comparator.comparingInt((String font) -> keys.get(font).size()).thenComparing(font -> font));
+            page = -1;
+            slot = 256;
+            for (String font : fontOrder) {
+                Set<GlyphKey> distinct = keys.get(font);
+                long needed = distinct.stream().filter(key -> !shared.containsKey(key)).count();
+                int capacity = (page < 0 ? 0 : 256 - slot) + 256 * countFreePages(reserved);
+                if (needed > capacity) {
+                    notice("named fonts too large for Bedrock's private-use pages use Bedrock's own font",
+                            font + " (" + distinct.size() + " glyphs)");
+                    continue;
+                }
+                for (AliasRequest request : fonts.get(font)) {
+                    GlyphKey key = GlyphKey.of(request.glyph());
+                    Integer existing = shared.get(key);
+                    if (existing != null) {
+                        request.bedrock = existing;
+                        continue;
+                    }
+                    if (slot > 255) {
+                        page = freePage(reserved);
+                        reserved.add(page);
+                        slot = 0;
+                    }
+                    int codePoint = page << 8 | slot++;
+                    glyphs.put(codePoint, request.glyph().withCodePoint(codePoint));
+                    allocated.put(codePoint, request.codePoint());
+                    shared.put(key, codePoint);
+                    request.bedrock = codePoint;
+                }
+            }
+        }
         return allocated;
     }
 
@@ -715,6 +957,16 @@ final class BitmapFontCompiler {
         return -1;
     }
 
+    private int countFreePages(Set<Integer> reserved) {
+        Set<Integer> used = new HashSet<>();
+        glyphs.keySet().forEach(codePoint -> used.add(codePoint >>> 8));
+        int count = 0;
+        for (int page = LAST_ALIAS_PAGE; page >= FIRST_ALIAS_PAGE; page--) {
+            if (!used.contains(page) && !reserved.contains(page)) count++;
+        }
+        return count;
+    }
+
     /**
      * Java's advances for its own font sheets (include/default.json of the client), so centred lines
      * can follow Java's integer rounding. Empty when the vanilla client is unavailable.
@@ -784,7 +1036,7 @@ final class BitmapFontCompiler {
                 boolean usable = variantColumns != null && variantColumns[0] == columns[0]
                         && variantColumns[1] == columns[1] + 1;
                 entries.put(codePoint, new TextLayoutTable.Entry(bedrock, usable ? variant : -1,
-                        columns[0], columns[1], glyph.javaAdvance()));
+                        columns[0], columns[1], font.startsWith("twilight:s/") ? 8 : glyph.javaAdvance()));
             });
             if (!entries.isEmpty()) fonts.put(font, entries);
         });
@@ -799,8 +1051,16 @@ final class BitmapFontCompiler {
         Map<String, Integer> native_ = new TreeMap<>(nativeFonts);
         native_.keySet().removeAll(mixedNativeFonts);
         native_.remove(TextLayoutTable.DEFAULT_FONT);
+        Map<Integer, double[]> screen = new TreeMap<>();
+        if (hudShader != null) {
+            hudAnchors.values().forEach(entries -> entries.values().forEach(id -> {
+                HudShader.Anchor anchor = hudShader.anchors().get(id);
+                if (anchor != null) screen.put(id, new double[]{anchor.xPercent(), anchor.yPercent(), anchor.layer(),
+                        anchor.opacity(), anchor.property()});
+            }));
+        }
         return new TextLayoutTable(fonts, spacerFirst, SPACER_COUNT, TextLayoutTable.ORIGIN, textAdvances, usableShades)
-                .withNativeFonts(native_);
+                .withNativeFonts(native_).withHudAnchors(hudAnchors, screen);
     }
 
     /** First inked column and inked width of each glyph cell, as Bedrock measures them (alpha above zero). */
@@ -887,6 +1147,16 @@ final class BitmapFontCompiler {
             }
         }
         if (last >= 0 && last + 1 < cellSize) page.setRGB(cellX + last + 1, cellY + cellSize / 2, 0x01FFFFFF);
+    }
+
+    /** Whether every pixel of the region is at least half opaque, as Java's legacy skin check requires. */
+    private static boolean opaque(BufferedImage image, int x, int y, int width, int height) {
+        for (int row = 0; row < height; row++) {
+            for (int column = 0; column < width; column++) {
+                if ((image.getRGB(x + column, y + row) >>> 24) < 128) return false;
+            }
+        }
+        return true;
     }
 
     /** The glyph with the ascent closest to its own that fits a {@code cell}-pixel cell, or null. */

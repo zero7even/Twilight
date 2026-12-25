@@ -57,6 +57,11 @@ public final class ProxyCore implements TwilightProxyApi {
     private final java.util.Set<String> hinted = ConcurrentHashMap.newKeySet();
     private final Map<String, Deque<Long>> recentTransfers = new ConcurrentHashMap<>();
     private volatile ProxyConfig config;
+
+    boolean runtimeRefreshEnabled() {
+        ProxyConfig current = config;
+        return current != null && !"off".equals(current.runtimeRefresh());
+    }
     private volatile Sessions geyser;
     /** Twilight's runtime on the proxy's Geyser (text layout, translations, loading protection), or null. */
     private volatile ProxyRuntime runtime;
@@ -64,6 +69,10 @@ public final class ProxyCore implements TwilightProxyApi {
     /** True with the proxy's real Geyser (not a test attacher): the runtime may start. */
     private final boolean realGeyser;
     private volatile boolean runtimeSettled;
+    /** How long the statement of what this proxy shows waits for Geyser to take the display entity. */
+    static final long DISPLAY_WAIT_MILLIS = 120_000;
+    private volatile long runtimeStarted;
+    private volatile boolean statementOwed;
     /** Why twilight-proxy is not attached to Geyser ("" once attached). */
     private volatile String geyserProblem = "not attached yet";
     private final Sessions.Attacher attacher;
@@ -77,6 +86,8 @@ public final class ProxyCore implements TwilightProxyApi {
     private volatile boolean attachedLate;
     private final java.util.concurrent.atomic.AtomicBoolean mappingsQueued = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile String mappingsState = "not written";
+    /** The item mappings written last, for {@link #mappingsState} after a content refresh. */
+    private volatile String writtenMappings;
     private volatile String reportedConflicts = "";
     private volatile boolean reportedCopies;
     private volatile List<String> mappingsCopies = List.of();
@@ -120,15 +131,57 @@ public final class ProxyCore implements TwilightProxyApi {
             ProxyRuntime running = runtime;
             String blocks = running == null ? null : running.packsChanged();
             ProxyModels shown = models;
-            String entities = shown == null ? null : shown.packsChanged();
-            if (entities != null) pendRestart(entities);
-            if (blocks != null && !blocks.equals(reportedBlocks)) {
+            String entities = shown == null ? null : shown.missing();
+            if (entities != null) needsGeyser("models", () -> {
+                shown.warnRestart();
+                pendRestart(entities);
+            });
+            if (blocks != null && (refreshing() != null || !blocks.equals(reportedBlocks))) needsGeyser("blocks", () -> {
+                if (blocks.equals(reportedBlocks)) return;
                 reportedBlocks = blocks;
                 platform.warn("Custom blocks for Geyser changed (" + blocks + "). Geyser registers custom blocks when it starts:"
                         + " restart the proxy; until then Bedrock players see new or changed blocks as before.", null);
                 pendRestart(blocks);
-            }
+            });
         });
+    }
+
+    /** Registers changed content with a Geyser that offers it while running, or null (Geyser's official builds). */
+    private volatile ContentRefresh contentRefresh;
+
+    /** {@link #contentRefresh} while the settings allow it. */
+    private ContentRefresh refreshing() {
+        return runtimeRefreshEnabled() ? contentRefresh : null;
+    }
+
+    /** Geyser has to register a change: with its content refresh when it offers one, else {@code restart} tells the admins now. */
+    private void needsGeyser(String reason, Runnable restart) {
+        ContentRefresh refresh = refreshing();
+        if (refresh == null) restart.run();
+        else refresh.request(reason, restart);
+    }
+
+    private void startContentRefresh(Sessions bridge) {
+        if (contentRefresh != null || !bridge.offersRefresh()) return;
+        contentRefresh = new ContentRefresh(platform::later, () -> bridge.refreshContent()
+                .orElseGet(() -> java.util.concurrent.CompletableFuture.failedFuture(new IllegalStateException("not offered"))),
+                reasons -> platform.async(() -> contentPublished(bridge)),
+                failure -> platform.warn("Geyser did not refresh its Bedrock content (" + com.siberanka.twilight.geyser.RuntimeContent.reason(failure)
+                        + "); the changes need a restart.", null));
+        platform.info("This Geyser can refresh Bedrock content while it runs; new items and models need no restart.");
+    }
+
+    /** Geyser published everything deployed before the refresh; later changes have asked for the next one. */
+    private void contentPublished(Sessions bridge) {
+        if (!enabled) return;
+        restartPending = null;
+        reportedBlocks = null;
+        String written = writtenMappings;
+        ContentRefresh next = contentRefresh;
+        if (written != null && (next == null || !next.busy())) mappingsState = written + ", registered";
+        platform.info("Geyser published the new Bedrock content without a restart.");
+        ProxyConfig current = config;
+        if (current != null) bridge.contentRefreshed(current.runtimeRefreshPlayers());
     }
 
     /**
@@ -251,6 +304,7 @@ public final class ProxyCore implements TwilightProxyApi {
     }
 
     private void attached(int attempt) {
+        startContentRefresh(geyser);
         retireStaleFiles();
         platform.info(attempt == 0 ? "Attached to Geyser: Bedrock players get each server's pack."
                 : "Attached to Geyser after it started (attempt " + (attempt + 1) + "): Bedrock players get each server's pack.");
@@ -450,6 +504,8 @@ public final class ProxyCore implements TwilightProxyApi {
                     early, earlyDisplays, earlySkulls);
             runtime = started;
             startModels(current, started);
+            Sessions attached = geyser;
+            if (attached != null) started.contentParts(attached);
             // The display variants of the packs already known are read off the proxy's threads.
             java.util.concurrent.CompletableFuture.runAsync(() -> {
                 for (String server : platform.serverNames()) store.pack(server).ifPresent(pack -> started.prepare(pack.path()));
@@ -458,12 +514,9 @@ public final class ProxyCore implements TwilightProxyApi {
             platform.warn("Twilight's text layout and loading protection are unavailable for this Geyser build: "
                     + Sessions.describe(failure), failure);
         } finally {
+            runtimeStarted = now();
             runtimeSettled = true;
-            if (runtime != null) {
-                for (String server : platform.serverNames()) {
-                    for (byte[] statement : capabilitiesStatement(server)) platform.sendToServer(server, statement);
-                }
-            }
+            stateCapabilities();
         }
     }
 
@@ -615,7 +668,7 @@ public final class ProxyCore implements TwilightProxyApi {
     /** Geyser is about to read custom_mappings (it does once, when it starts). */
     void beforeGeyserItems() {
         retireStaleFiles();
-        writeItemMappings();
+        writeItemMappings(true);
         if (skippedCraftEngineItems > 0) {
             platform.info("Left " + skippedCraftEngineItems + " item(s) to CraftEngine's Geyser extension.");
         }
@@ -642,14 +695,23 @@ public final class ProxyCore implements TwilightProxyApi {
                         + " Twilight) and would register items twice or send a second Twilight pack.", null);
             }
             if (!retired.isEmpty() && bridge.itemsRegistered()) {
-                pendRestart(retired.size() + " stale Twilight file(s) removed from Geyser");
+                filesRemoved("stale files", retired.size() + " stale Twilight file(s) removed from Geyser");
             }
             int foreign = ProxyConflicts.foreign(folder.get(), current.conflicts(), platform.dataDirectory().resolve("retired"),
                     (message, cause) -> platform.warn(message, cause));
-            if (foreign > 0 && bridge.itemsRegistered()) pendRestart(foreign + " mapping file(s) of other tools removed from Geyser");
+            if (foreign > 0 && bridge.itemsRegistered()) {
+                filesRemoved("foreign files", foreign + " mapping file(s) of other tools removed from Geyser");
+            }
         } catch (IOException | RuntimeException failure) {
             platform.warn("Could not move stale Twilight files out of Geyser: " + failure.getMessage(), failure);
         }
+    }
+
+    /** Files Geyser had loaded are gone. During a refresh Geyser has not read its folder yet, so it already leaves them out. */
+    private void filesRemoved(String reason, String what) {
+        ContentRefresh refresh = refreshing();
+        if (refresh != null && refresh.joined(reason, () -> pendRestart(what))) return;
+        needsGeyser(reason, () -> pendRestart(what));
     }
 
     // --- Backends on this machine -----------------------------------------------------------
@@ -750,6 +812,8 @@ public final class ProxyCore implements TwilightProxyApi {
     private void restartIfEmpty() {
         ProxyConfig current = config;
         if (restartPending == null || restarting || current == null || !current.restartWhenEmpty()) return;
+        ContentRefresh refresh = refreshing();
+        if (refresh != null && refresh.busy()) return;
         if (clock.getAsLong() - restartPendingSince < 60_000 || platform.onlinePlayers() != 0) return;
         restarting = true;
         platform.warn("Stopping the proxy so Geyser registers the changed Bedrock items (" + restartPending
@@ -771,7 +835,12 @@ public final class ProxyCore implements TwilightProxyApi {
      * {@link ItemMappings#FILE} in Geyser's {@code custom_mappings}. Geyser registers custom items when it starts;
      * a file that changes afterwards needs a proxy restart, which is logged.
      */
-    private synchronized void writeItemMappings() {
+    private void writeItemMappings() {
+        writeItemMappings(false);
+    }
+
+    /** @param reading Geyser reads the file right after this */
+    private synchronized void writeItemMappings(boolean reading) {
         Sessions bridge = geyser;
         ProxyConfig current = config;
         if (bridge == null || current == null) return;
@@ -843,16 +912,23 @@ public final class ProxyCore implements TwilightProxyApi {
             boolean changed = ItemMappings.write(custom, merge);
             String summary = merge.count() + " item(s) from " + (servers.isEmpty() ? "no server" : String.join(", ", servers.keySet()));
             boolean registered = bridge.itemsRegistered() || attachedLate;
+            writtenMappings = summary;
             if (changed && registered) {
-                mappingsState = summary + "; restart the proxy to register the changes";
-                platform.warn("Item mappings for Geyser changed (" + summary + "). Geyser registers custom items when it starts:"
-                        + " restart the proxy; until then Bedrock players see new or changed items as their base item.", null);
-                pendRestart(summary);
+                Runnable restart = () -> {
+                    mappingsState = summary + "; restart the proxy to register the changes";
+                    platform.warn("Item mappings for Geyser changed (" + summary + "). Geyser registers custom items when it starts:"
+                            + " restart the proxy; until then Bedrock players see new or changed items as their base item.", null);
+                    pendRestart(summary);
+                };
+                ContentRefresh refresh = refreshing();
+                if (refresh != null) mappingsState = summary + "; waiting for Geyser's content refresh";
+                if (!reading || refresh == null || !refresh.joined("items", restart)) needsGeyser("items", restart);
             } else if (changed) {
                 mappingsState = summary;
                 platform.info("Wrote item mappings for Geyser: " + summary + ".");
             } else {
-                mappingsState = summary + (registered ? ", registered" : "");
+                ContentRefresh refresh = refreshing();
+                if (refresh == null || restartPending == null && !refresh.busy()) mappingsState = summary + (registered ? ", registered" : "");
             }
         } catch (IOException | RuntimeException failure) {
             mappingsState = "could not be written";
@@ -924,6 +1000,8 @@ public final class ProxyCore implements TwilightProxyApi {
 
     public void disable() {
         enabled = false;
+        ContentRefresh refresh = contentRefresh;
+        if (refresh != null) refresh.close();
         ProxyRuntime running = runtime;
         if (running != null) running.close();
         models = null;
@@ -1033,7 +1111,7 @@ public final class ProxyCore implements TwilightProxyApi {
         java.util.List<byte[]> replies = new ArrayList<>(2);
         byte[] request = transfers.onMessage(server, message, current.maxPackBytes());
         if (request != null) replies.add(request);
-        if (statementReady(enabled, realGeyser, runtimeSettled)) {
+        if (statementReady()) {
             byte[] features = transfers.capabilities(server, message, capabilities());
             if (features != null) replies.add(features);
         }
@@ -1046,8 +1124,35 @@ public final class ProxyCore implements TwilightProxyApi {
      * Empty without a shared secret.
      */
     public List<byte[]> capabilitiesStatement(String server) {
-        if (!statementReady(enabled, realGeyser, runtimeSettled)) return List.of();
+        if (!statementReady()) return List.of();
         return transfers.capabilities(server, capabilities());
+    }
+
+    /** {@link #capabilitiesStatement} for a server a player has just begun to play on; also repeats what is known about entity models. */
+    public List<byte[]> playing(String server) {
+        ProxyModels shown = models;
+        if (shown != null) shown.playing(server);
+        return capabilitiesStatement(server);
+    }
+
+    private boolean statementReady() {
+        ProxyRuntime running = runtime;
+        return statementReady(enabled, realGeyser, runtimeSettled)
+                && displaysDecided(running != null && running.displaysPending(), now() - runtimeStarted);
+    }
+
+    /** A player can reach a server before Geyser has started; saying "no item displays" then would cost the server two builds. */
+    static boolean displaysDecided(boolean pending, long sinceStart) {
+        return !pending || sinceStart >= DISPLAY_WAIT_MILLIS;
+    }
+
+    private void stateCapabilities() {
+        if (runtime == null) return;
+        statementOwed = !statementReady();
+        if (statementOwed) return;
+        for (String server : platform.serverNames()) {
+            for (byte[] statement : capabilitiesStatement(server)) platform.sendToServer(server, statement);
+        }
     }
 
     static boolean statementReady(boolean enabled, boolean realGeyser, boolean settled) {
@@ -1060,6 +1165,7 @@ public final class ProxyCore implements TwilightProxyApi {
         if (running == null) return;
         try {
             running.sightings().flush(transfers::keyFor, platform::sendToServer);
+            running.spriteSightings().flush(transfers::keyFor, platform::sendToServer);
         } catch (RuntimeException failure) {
             platform.warn("Could not report item display sightings to the servers: " + failure.getMessage(), null);
         }
@@ -1311,6 +1417,7 @@ public final class ProxyCore implements TwilightProxyApi {
     /** Every five seconds (package-private for tests). */
     void sweep() {
         transfers.sweep();
+        if (statementOwed) stateCapabilities();
         ProxyModels shown = models;
         if (shown != null) {
             try {
@@ -1370,6 +1477,7 @@ public final class ProxyCore implements TwilightProxyApi {
                 environment, assessment, layers, extra, settings);
         ProxyModels shown = models;
         lines = new java.util.ArrayList<>(lines);
+        if (geyser != null) lines.add("Runtime content refresh: " + refreshState());
         if (shown != null) lines.addAll(shown.report(restartPending));
         else if (config != null && !config.entityModels()) lines.add("Entity models: disabled (bedrock.entity-models: false).");
         else if (running == null) lines.add("Entity models: waiting for the Geyser runtime.");
@@ -1383,6 +1491,11 @@ public final class ProxyCore implements TwilightProxyApi {
             lines.add("The report could not be saved: " + failure.getMessage());
         }
         return String.join("\n", lines);
+    }
+
+    private String refreshState() {
+        ContentRefresh refresh = contentRefresh;
+        return !runtimeRefreshEnabled() ? "off" : refresh == null ? "not offered by this Geyser" : refresh.status();
     }
 
     public String statusText() {

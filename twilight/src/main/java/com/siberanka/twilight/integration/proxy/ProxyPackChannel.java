@@ -45,6 +45,8 @@ import java.util.logging.Level;
 public final class ProxyPackChannel implements PluginMessageListener, Listener, AutoCloseable {
     private static final int CHUNKS_PER_TICK = 2;
     private static final long FULL_TRANSFER_COOLDOWN_MILLIS = 30_000;
+    /** A request that is not served now is offered again after this; the proxy drops its unanswered request after 30-35 s. */
+    static final long OFFER_AGAIN_TICKS = 45L * 20;
     private static final int NONCE_MEMORY = 1024;
 
     private final Plugin plugin;
@@ -66,8 +68,11 @@ public final class ProxyPackChannel implements PluginMessageListener, Listener, 
     private boolean closed;
     private Transfer active;
     private long lastCompleted;
+    private byte[] lastSent;
+    private final java.util.Set<UUID> offers = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private volatile java.util.function.Consumer<PackChannel.Capabilities> capabilities = ignored -> { };
     private volatile java.util.function.Consumer<List<String>> displayed = ignored -> { };
+    private volatile java.util.function.Consumer<List<String>> sprites = ignored -> { };
     private volatile java.util.function.Consumer<PackChannel.Viewers> viewers = ignored -> { };
     private volatile java.util.function.Consumer<PackChannel.ModelReady> modelReady = ignored -> { };
     private volatile java.util.function.Consumer<UUID> viewerQuit = ignored -> { };
@@ -86,6 +91,11 @@ public final class ProxyPackChannel implements PluginMessageListener, Listener, 
     /** Receives the items the proxy saw in item displays without a model in this server's pack (verified). */
     public void onDisplayed(java.util.function.Consumer<List<String>> listener) {
         displayed = listener;
+    }
+
+    /** Receives the chat atlas sprites the proxy laid out for players on this server (verified). */
+    public void onSprites(java.util.function.Consumer<List<String>> listener) {
+        sprites = listener;
     }
 
     /** Receives the Bedrock players the proxy can show entity models to (verified). */
@@ -285,6 +295,10 @@ public final class ProxyPackChannel implements PluginMessageListener, Listener, 
             displayed.accept(seen.keys());
             return;
         }
+        if (decoded instanceof PackChannel.Sprites seen) {
+            sprites.accept(seen.keys());
+            return;
+        }
         if (!(decoded instanceof PackChannel.Request request)) return;
         if (usedNonces.put(HexFormat.of().formatHex(request.nonce()), Boolean.TRUE) != null) return;
         synchronized (this) {
@@ -292,10 +306,35 @@ public final class ProxyPackChannel implements PluginMessageListener, Listener, 
             if (current == null) { prepareLater(); return; }
             if (!MessageDigest.isEqual(current.sha256(), request.sha256())) return;
             long now = System.currentTimeMillis();
-            if (active != null || now - lastCompleted < FULL_TRANSFER_COOLDOWN_MILLIS) return;
+            if (!serves(active != null, now - lastCompleted, lastSent, request.sha256())) {
+                offerAgain(player);
+                return;
+            }
             active = new Transfer(player.getUniqueId(), request.nonce(), current, signer);
         }
         pump();
+    }
+
+    /**
+     * Whether a valid request is served now: one transfer at a time, and the same pack at most once per cooldown. A pack
+     * built after the last transfer goes out at once, or the proxy would keep the older one.
+     */
+    static boolean serves(boolean busy, long sinceCompleted, byte[] lastSent, byte[] requested) {
+        if (busy) return false;
+        return sinceCompleted >= FULL_TRANSFER_COOLDOWN_MILLIS || lastSent == null || !MessageDigest.isEqual(lastSent, requested);
+    }
+
+    /** Announces the pack again later, so a request that was not served does not leave the proxy without the pack. */
+    private void offerAgain(Player player) {
+        UUID id = player.getUniqueId();
+        if (!offers.add(id)) return;
+        later.accept(() -> {
+            offers.remove(id);
+            synchronized (this) {
+                if (closed) return;
+            }
+            announce(player);
+        }, OFFER_AGAIN_TICKS);
     }
 
     /** Sends the next chunks of the active transfer, then again next tick until done. */
@@ -330,7 +369,10 @@ public final class ProxyPackChannel implements PluginMessageListener, Listener, 
     private synchronized void finish(Transfer transfer, boolean complete) {
         if (active == transfer) active = null;
         if (transfer.snapshot != ready && (ready == null || !transfer.snapshot.path.equals(ready.path))) transfer.snapshot.delete();
-        if (complete) lastCompleted = System.currentTimeMillis();
+        if (complete) {
+            lastCompleted = System.currentTimeMillis();
+            lastSent = transfer.snapshot.sha256();
+        }
     }
 
     /** Prepares a snapshot on a background thread. */

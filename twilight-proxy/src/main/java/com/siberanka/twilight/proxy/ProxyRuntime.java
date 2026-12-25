@@ -9,9 +9,12 @@ import com.siberanka.twilight.geyser.LoadingGuard;
 import com.siberanka.twilight.integration.display.DisplayIndex;
 import com.siberanka.twilight.integration.display.GeyserDisplayBridge;
 import com.siberanka.twilight.integration.display.GeyserRiderNames;
+import com.siberanka.twilight.integration.mob.GeyserCustomRiptide;
 import com.siberanka.twilight.integration.display.GeyserWornElytra;
 import com.siberanka.twilight.integration.text.GeyserLanguageBridge;
 import com.siberanka.twilight.integration.text.GeyserTextLayoutBridge;
+import com.siberanka.twilight.integration.text.ItemTextBridge;
+import com.siberanka.twilight.integration.text.TabNameBridge;
 import org.geysermc.geyser.api.GeyserApi;
 import org.geysermc.geyser.session.GeyserSession;
 
@@ -39,13 +42,17 @@ final class ProxyRuntime implements AutoCloseable {
     private static final int MAX_CACHED = 64;
 
     private final GeyserTextLayoutBridge text;
+    private ItemTextBridge itemText;
+    private TabNameBridge tabNames;
     private final GeyserLanguageBridge language;
     private final LoadingGuard guard;
     private volatile GeyserDisplayBridge displays;
     private volatile GeyserRiderNames riderNames;
+    private volatile GeyserCustomRiptide customRiptide;
     private volatile GeyserWornElytra wornElytra;
     private volatile SessionDisplays sessionDisplays;
     private final DisplaySightings sightings = new DisplaySightings();
+    private final SpriteSightings spriteSightings = new SpriteSightings();
     private volatile com.siberanka.twilight.network.NetworkSettings networkSettings =
             com.siberanka.twilight.network.NetworkSettings.DEFAULTS;
     private volatile com.siberanka.twilight.network.BedrockNetwork network;
@@ -76,10 +83,11 @@ final class ProxyRuntime implements AutoCloseable {
         Logger logger = logger(platform);
         var decision = ProxyConflicts.assess(platform.dataDirectory(), platform, config.conflicts());
         GeyserTextLayoutBridge text = null;
+        SessionLayouts layouts = new SessionLayouts(packOf);
         GeyserLanguageBridge language = null;
         LoadingGuard guard = null;
         try {
-            if (config.textLayout() && !decision.craftEngine().surfaces()) text = GeyserTextLayoutBridge.create(owner, new SessionLayouts(packOf), logger, true);
+            if (config.textLayout() && !decision.craftEngine().surfaces()) text = GeyserTextLayoutBridge.create(owner, layouts, logger, true);
         } catch (RuntimeException | LinkageError failure) {
             platform.warn("Java text layout is unavailable for this Geyser build; custom font glyphs keep Bedrock's layout.", failure);
         }
@@ -94,6 +102,31 @@ final class ProxyRuntime implements AutoCloseable {
             platform.warn("Loading protection is unavailable for this Geyser build.", failure);
         }
         ProxyRuntime runtime = new ProxyRuntime(text, language, guard);
+        try {
+            if (text != null) {
+                SpriteSightings sprites = runtime.spriteSightings;
+                text.onSprites((session, key) -> {
+                    java.util.UUID player = session.javaUuid();
+                    if (player != null) platform.currentServer(player).ifPresent(server -> sprites.seen(server, key));
+                });
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            platform.warn("Chat sprites cannot be reported to the servers for this Geyser build.", failure);
+        }
+        try {
+            if (text != null && config.textLayout() && config.itemText()) {
+                runtime.itemText = ItemTextBridge.create(owner, layouts, logger);
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            platform.warn("Item text is unavailable for this Geyser build.", failure);
+        }
+        try {
+            if (text != null && config.textLayout() && config.tabNames()) {
+                runtime.tabNames = TabNameBridge.create(owner, layouts, logger);
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            platform.warn("Player-list names are unavailable for this Geyser build.", failure);
+        }
         runtime.networkSettings = config.network();
         if (config.network().enabled()) {
             int threads = com.siberanka.twilight.network.Threads.network(config.network().threads(), 0);
@@ -158,6 +191,11 @@ final class ProxyRuntime implements AutoCloseable {
             platform.warn("Java's rider name rule is unavailable for this Geyser build.", failure);
         }
         try {
+            runtime.customRiptide = GeyserCustomRiptide.create(owner, logger);
+        } catch (RuntimeException | LinkageError failure) {
+            platform.warn("Custom trident Riptide is unavailable for this Geyser build.", failure);
+        }
+        try {
             runtime.wornElytra = GeyserWornElytra.createForSessions(owner, logger, packOf);
         } catch (RuntimeException | LinkageError failure) {
             platform.warn("Custom elytras stay vanilla for Bedrock viewers on this Geyser build.", failure);
@@ -215,6 +253,7 @@ final class ProxyRuntime implements AutoCloseable {
         layers.add(layer("custom blocks", blocks != null, "note block / tripwire / mushroom blocks", "off (bedrock.custom-blocks) or unavailable"));
         layers.add(layer("player head skins", skulls != null, "custom skulls", "off (bedrock.player-heads) or unavailable"));
         layers.add(layer("rider name rule", riderNames != null, "ridden mobs show no name", "unavailable for this Geyser build"));
+        layers.add(layer("custom trident riptide", customRiptide != null, "custom tridents launch Bedrock players like Java", "unavailable for this Geyser build"));
         layers.add(layer("custom elytras on other players", wornElytra != null, "Java elytra models", "unavailable for this Geyser build"));
         layers.add(layer("Bedrock network layer", network != null, "held-back updates, per-connection limits", "off (bedrock-network.enabled) or unavailable"));
         return layers;
@@ -225,6 +264,12 @@ final class ProxyRuntime implements AutoCloseable {
                 : com.siberanka.twilight.conflicts.Diagnostics.Layer.off(name, whyNot);
     }
 
+    /** Geyser has not taken the display entity yet: it asks for entity definitions some seconds after the proxy starts. */
+    boolean displaysPending() {
+        GeyserDisplayBridge bridge = displays;
+        return bridge != null && !bridge.registered();
+    }
+
     boolean showsItemDisplays() {
         GeyserDisplayBridge bridge = displays;
         return bridge != null && bridge.registered();
@@ -233,6 +278,11 @@ final class ProxyRuntime implements AutoCloseable {
     /** Items seen in displays without a model, to report to their servers. */
     DisplaySightings sightings() {
         return sightings;
+    }
+
+    /** Chat sprites to report to their servers. */
+    SpriteSightings spriteSightings() {
+        return spriteSightings;
     }
 
     /** Reads a new pack's display variants off the event loop, before a session needs them. */
@@ -252,6 +302,22 @@ final class ProxyRuntime implements AutoCloseable {
 
     private volatile CustomBlocks blocks;
     private volatile com.siberanka.twilight.geyser.CustomSkulls skulls;
+
+    private Sessions contentSessions;
+    private java.util.List<com.siberanka.twilight.geyser.RuntimeContent.Part> registeredParts = java.util.List.of();
+
+    void contentParts(Sessions sessions) {
+        java.util.List<com.siberanka.twilight.geyser.RuntimeContent.Part> parts = new java.util.ArrayList<>();
+        if (blocks != null) parts.add(blocks.content());
+        if (skulls != null) parts.add(skulls.content());
+        if (models != null) {
+            parts.add(models.bridge().content());
+            parts.add(models.content());
+        }
+        contentSessions = sessions;
+        registeredParts = java.util.List.copyOf(parts);
+        sessions.contentParts(parts);
+    }
 
     /**
      * The servers' packs changed: their translations are read again.
@@ -279,7 +345,12 @@ final class ProxyRuntime implements AutoCloseable {
 
     @Override
     public void close() {
-        for (AutoCloseable part : new AutoCloseable[]{network, text, language, guard, blocks, skulls, displays, riderNames, wornElytra, models}) {
+        if (contentSessions != null) contentSessions.removeContentParts(registeredParts);
+        try {
+            if (text != null) text.onSprites(null);
+        } catch (RuntimeException ignored) {
+        }
+        for (AutoCloseable part : new AutoCloseable[]{network, tabNames, itemText, text, language, guard, blocks, skulls, displays, riderNames, customRiptide, wornElytra, models}) {
             if (part == null) continue;
             try {
                 part.close();
@@ -320,7 +391,7 @@ final class ProxyRuntime implements AutoCloseable {
                 if (layout == null) layout = NONE;
                 layouts.put(pack.get(), layout);
             }
-            return layout == NONE || layout.table() == null ? null : layout;
+            return layout == NONE ? null : layout;
         }
 
         @Override public String describe() {
